@@ -13,7 +13,7 @@ def rep(a, b):
 rep("results.push({refEnd, net, days, winPct: days?(wins/days*100):0, trades:r.trades.length});",
     "results.push({refEnd, net, days, winPct: days?(wins/days*100):0, trades:r.trades.length, sl:r.trades.filter(t=>t.reason==='SL').length});   /*SWEEPSL*/")
 JS = r"""
-(function(){
+window.addEventListener('load', function(){   // after every other script (the sweep view is redefined later in the page)
   const _r = renderSweep;
   renderSweep = function(results, base){
     _r(results, base);
@@ -26,7 +26,7 @@ JS = r"""
       tr.insertAdjacentHTML('beforeend', '<td class="center">' + (r.sl != null ? r.sl : '-') + '</td><td class="center">' + pct + '</td>');
     });
   };
-})();
+});
 """
 rep("</body>", "<script>" + JS + "</script>\n</body>")
 shutil.copyfile(P, P + ".baksweepsl")
