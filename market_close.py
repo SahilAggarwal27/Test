@@ -2,7 +2,9 @@
 # Daily market-close WhatsApp (via Maytapi): NIFTY + SENSEX close with up/down, top 4 and bottom 4 sector indices.
 #   python3 market_close.py --setup     one-time: asks for Maytapi product id, phone id, API token (hidden) and numbers
 #   python3 market_close.py --dry-run   print today's message, send nothing
-#   python3 market_close.py             build and send the close message (cron 15:31 IST, Mon-Fri; skips market holidays)
+#   python3 market_close.py             build, CHECK and send the close message (cron 15:36 IST, Mon-Fri; skips market holidays)
+#                                       checks: today's data, quotes after the close, no 0.00 change, NIFTY NSE vs Yahoo within 0.3%,
+#                                       sane moves; retries ~12 min; if still wrong -> NOT sent to the group, warning to cfg "admin"
 #   python3 market_close.py --open      same message titled "Market Open" (cron 09:16 IST)
 #   python3 market_close.py --groups D R    list your WhatsApp groups whose name contains "D R" (ids to add)
 #   python3 market_close.py --add-to ID     add a number / group id to the recipients
@@ -47,12 +49,12 @@ def nse_all():
     return day, (q(nifty) if nifty else None), [q(r) for r in sect]
 
 def yahoo(sym):
-    d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.request.quote(sym)}?range=5d&interval=1d"))
-    r = d["chart"]["result"][0]; closes = [c for c in r["indicators"]["quote"][0]["close"] if c is not None]
-    ts = [t for t, c in zip(r["timestamp"], r["indicators"]["quote"][0]["close"]) if c is not None]
-    last, prev = closes[-1], closes[-2]
-    day = datetime.datetime.fromtimestamp(ts[-1], IST).date()
-    return day, {"last": last, "chg": last - prev, "pct": (last - prev) / prev * 100}
+    # live price + previous close from the chart meta (the daily-bar list can repeat yesterday's bar near the close)
+    d = json.loads(get(f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.request.quote(sym)}?range=1d&interval=1m"))
+    m = d["chart"]["result"][0]["meta"]
+    last = float(m["regularMarketPrice"]); prev = float(m.get("chartPreviousClose") or m.get("previousClose"))
+    at = datetime.datetime.fromtimestamp(int(m["regularMarketTime"]), IST)
+    return at.date(), {"last": last, "chg": last - prev, "pct": (last - prev) / prev * 100, "at": at}
 
 YSECT = {"Nifty Bank": "^NSEBANK", "Nifty IT": "^CNXIT", "Nifty Auto": "^CNXAUTO", "Nifty Pharma": "^CNXPHARMA", "Nifty FMCG": "^CNXFMCG",
          "Nifty Metal": "^CNXMETAL", "Nifty Realty": "^CNXREALTY", "Nifty Energy": "^CNXENERGY", "Nifty Media": "^CNXMEDIA",
@@ -71,6 +73,25 @@ def collect():
             except Exception: pass
     sday, sx = yahoo("^BSESN")
     return today, day, src, nifty, {"name": "Sensex", **sx}, sect
+
+def verify(today, day, nifty, sensex, sect, closing):
+    """Sanity checks before anything is sent. Returns a list of problems (empty = OK)."""
+    bad = []
+    now = datetime.datetime.now(IST)
+    if day != today: bad.append("NSE data is not from today (%s)" % day)
+    if sensex["at"].date() != today: bad.append("SENSEX quote is not from today")
+    if closing and (sensex["at"].hour, sensex["at"].minute) < (15, 29): bad.append("SENSEX quote is from %s, before the close" % sensex["at"].strftime("%H:%M"))
+    if not closing and (now - sensex["at"]).total_seconds() > 600: bad.append("SENSEX quote is stale (%s)" % sensex["at"].strftime("%H:%M"))
+    for nm, q in (("NIFTY", nifty), ("SENSEX", sensex)):
+        if abs(q["pct"]) > 8: bad.append("%s move %.2f%% looks wrong" % (nm, q["pct"]))
+        if abs(q["chg"]) < 0.005: bad.append("%s change is exactly 0.00 - quote not updated" % nm)
+    try:                                                    # cross-check NIFTY: NSE vs Yahoo
+        _, yn = yahoo("^NSEI")
+        if abs(yn["last"] - nifty["last"]) / nifty["last"] > 0.003: bad.append("NIFTY differs between NSE (%.2f) and Yahoo (%.2f)" % (nifty["last"], yn["last"]))
+    except Exception as e: bad.append("could not cross-check NIFTY (%s)" % e)
+    if (nifty["pct"] > 0.4 and sensex["pct"] < -0.4) or (nifty["pct"] < -0.4 and sensex["pct"] > 0.4): bad.append("NIFTY and SENSEX moved in opposite directions")
+    if len(sect) < 8: bad.append("only %d sector indices" % len(sect))
+    return bad
 
 def fmt_line(name, q):
     up = q["chg"] >= 0
@@ -119,11 +140,23 @@ if __name__ == "__main__":
         c["to"] = ",".join(tos); json.dump(c, open(CFG, "w")); os.chmod(CFG, 0o600); print("recipients:", len(tos)); sys.exit(0)
     dry = "--dry-run" in sys.argv
     title = "Market Open" if "--open" in sys.argv else "Market Close"
-    today, day, src, nifty, sensex, sect = collect()
-    if day and day != today and not dry:
-        print(today, "- market closed today (last data %s), nothing sent" % day); sys.exit(0)
+    closing = title == "Market Close"
+    tries = 1 if dry else 8                                 # retry every 90 s (~12 min) until the numbers check out
+    for attempt in range(tries):
+        today, day, src, nifty, sensex, sect = collect()
+        if day and day != today and attempt == 0 and not dry:
+            print(today, "- market closed today (last data %s), nothing sent" % day); sys.exit(0)
+        bad = verify(today, day, nifty, sensex, sect, closing)
+        if not bad: break
+        print(datetime.datetime.now(IST).strftime("%H:%M:%S"), "check failed:", "; ".join(bad))
+        if attempt < tries - 1: time.sleep(90)
     text = message(today, nifty, sensex, sect, title)
-    print(text); print("\n(data: %s, %d sector indices)" % (src, len(sect)))
+    print(text); print("\n(data: %s, %d sector indices) checks: %s" % (src, len(sect), "OK" if not bad else "FAILED - " + "; ".join(bad)))
     if dry: sys.exit(0)
     if not os.path.exists(CFG): sys.exit("No Maytapi settings yet - run:  python3 market_close.py --setup")
-    print("delivered to", send(json.load(open(CFG)), text), "recipient(s)")
+    cfg = json.load(open(CFG))
+    if bad:                                                 # never send unverified numbers to the group
+        if cfg.get("admin"):
+            send(dict(cfg, to=cfg["admin"]), "⚠️ " + title + " message NOT sent to the group - data check failed:\n- " + "\n- ".join(bad) + "\n\n(Draft)\n" + text)
+        sys.exit("not sent - data check failed")
+    print("delivered to", send(cfg, text), "recipient(s)")
