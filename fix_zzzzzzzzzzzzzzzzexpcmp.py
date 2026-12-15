@@ -78,6 +78,13 @@ rep("      ceTrades.forEach(t => dayTrades.push({...t, date, instrument:inst, le
     "      ceTrades.forEach(t => dayTrades.push({...t, date, instrument:inst, leg:'CE', strike:atm, expiry:tgt}));\n"
     "      peTrades.forEach(t => dayTrades.push({...t, date, instrument:inst, leg:'PE', strike:atm, expiry:tgt}));")
 
+# 6) further expiries are thinly traded: drop minutes with a 0 / missing premium on either leg, and fix 0 lows
+rep("spot: r.spot, exp: r.exp }));\n    };\n    let series = mseries(date);",
+    "spot: r.spot, exp: r.exp }))\n"
+    "        .filter(x => !(params.expiryType && params.expiryType !== 'nearest') || (x.ce > 0 && x.pe > 0))\n"
+    "        .map(x => (params.expiryType && params.expiryType !== 'nearest') ? Object.assign(x, { ce_l: (x.ce_l > 0 ? x.ce_l : x.ce), pe_l: (x.pe_l > 0 ? x.pe_l : x.pe), ce_h: (x.ce_h > 0 ? x.ce_h : x.ce), pe_h: (x.pe_h > 0 ? x.pe_h : x.pe) }) : x);\n"
+    "    };\n    let series = mseries(date);")
+
 # 5) Scenario entry
 rep("['rb:sq14','Exit at 2:00 PM'], ['rb:compare','\\u2696\\ufe0f Compare: 3:25 PM vs 2:00 PM']],",
     "['rb:sq14','Exit at 2:00 PM'], ['rb:compare','\\u2696\\ufe0f Compare: 3:25 PM vs 2:00 PM'],"
