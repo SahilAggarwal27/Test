@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Daily market-close WhatsApp (via Maytapi): NIFTY + SENSEX close with up/down, top 4 and bottom 4 sector indices.
+# Daily market-close WhatsApp (via Maytapi): NIFTY + SENSEX + BANK NIFTY close with up/down, top 4 and bottom 4 sector indices.
 #   python3 market_close.py --setup     one-time: asks for Maytapi product id, phone id, API token (hidden) and numbers
 #   python3 market_close.py --dry-run   print today's message, send nothing
 #   python3 market_close.py             build, CHECK and send the close message (cron 15:36 IST, Mon-Fri; skips market holidays)
@@ -91,6 +91,9 @@ def verify(today, day, nifty, sensex, sect, closing):
     except Exception as e: bad.append("could not cross-check NIFTY (%s)" % e)
     if (nifty["pct"] > 0.4 and sensex["pct"] < -0.4) or (nifty["pct"] < -0.4 and sensex["pct"] > 0.4): bad.append("NIFTY and SENSEX moved in opposite directions")
     if len(sect) < 8: bad.append("only %d sector indices" % len(sect))
+    bank = next((r for r in sect if r["name"].lower() == "nifty bank"), None)
+    if not bank: bad.append("BANK NIFTY missing")
+    elif abs(bank["pct"]) > 8 or abs(bank["chg"]) < 0.005: bad.append("BANK NIFTY change looks wrong (%.2f)" % bank["chg"])
     return bad
 
 def fmt_line(name, q):
@@ -107,10 +110,12 @@ def maytapi_groups(cfg, needle):
         if n in nm.lower().replace(".", "").replace(" ", ""): print(g.get("id"), "|", nm)
 
 def message(today, nifty, sensex, sect, title="Market Close"):
+    bank = next((r for r in sect if r["name"].lower() == "nifty bank"), None)
     s = sorted(sect, key=lambda r: r["pct"], reverse=True)
     top, bot = s[:4], s[-4:][::-1]
     p = lambda r: f"{'+' if r['pct'] >= 0 else '−'}{abs(r['pct']):.2f}%"
-    L = [f"{'🔔' if title == 'Market Open' else '📊'} *{title} — {today.strftime('%a, %d %b %Y')}*", "", fmt_line("NIFTY 50", nifty), fmt_line("SENSEX", sensex), "",
+    L = [f"{'🔔' if title == 'Market Open' else '📊'} *{title} — {today.strftime('%a, %d %b %Y')}*", "", fmt_line("NIFTY 50", nifty), fmt_line("SENSEX", sensex)] + \
+        ([fmt_line("BANK NIFTY", bank)] if bank else []) + ["",
          "🏆 *Top 4 sectors*"] + [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(top)] + ["", "🔻 *Bottom 4 sectors*"] + \
         [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(bot)] + ["", "_D.R. Brokers_"]
     return "\n".join(L)
