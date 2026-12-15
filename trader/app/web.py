@@ -89,7 +89,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px;borde
 button{background:#2a2f3a;color:#fff;border:0;border-radius:8px;padding:8px 12px;cursor:pointer}
 .kill{background:#b91c1c}.on{background:#15803d}a{color:#60a5fa}</style></head><body>
 <h1>D.R. Quant Trader</h1>
-<div class=row id=top></div>
+<div class=row id=topbar></div>
 <div class=card><b>Strategies</b><table id=st></table></div><br>
 <div class=card><b>Positions</b><table id=pos></table></div><br>
 <div class=card><b>Log</b><table id=ev></table></div>
@@ -98,7 +98,7 @@ const f=(u,o)=>fetch(u,o).then(r=>r.json());
 const post=u=>f(u,{method:'POST'}).then(load);
 function cls(v){return v>=0?'g':'r'}
 async function load(){const s=await f('/api/state');
-top.innerHTML=`<div class=card>Mode<div class="b ${s.mode=='live'?'r':'y'}">${s.mode.toUpperCase()}</div></div>
+document.getElementById("topbar").innerHTML=`<div class=card>Mode<div class="b ${s.mode=='live'?'r':'y'}">${s.mode.toUpperCase()}</div></div>
 <div class=card>Kite<div class="b ${s.logged_in?'g':'r'}">${s.logged_in?'Logged in':'<a href=/login>Login</a>'}</div></div>
 <div class=card>Realised<div class="b ${cls(s.realised)}">₹${s.realised.toLocaleString('en-IN')}</div></div>
 <div class=card>Open MTM<div class="b ${cls(s.unrealised)}">₹${s.unrealised.toLocaleString('en-IN')}</div></div>
