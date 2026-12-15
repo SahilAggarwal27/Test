@@ -63,21 +63,21 @@
       const r = ser[i];
       if (st === 'short') {
         if (r.h >= sl) {
-          out.push({ side: 'S', et, ep, xt: r.time, xp: sl, reason: 'SL', pnl: (ep - sl) * lot });
+          out.push({ side: 'S', et, ep, xt: r.time, xd: r.dt, xp: sl, reason: 'SL', pnl: (ep - sl) * lot });
           if (revMode === 'off') { st = 'done'; break; }
           st = 'long'; ep = sl; et = r.time;
           stop = (revMode === 'candle') ? r.l : refLow;
           if (!(stop < ep)) stop = refLow;
         }
       } else if (st === 'long') {
-        if (r.l <= stop) { out.push({ side: 'B', et, ep, xt: r.time, xp: stop, reason: 'REV-SL', pnl: (stop - ep) * lot }); st = 'done'; break; }
+        if (r.l <= stop) { out.push({ side: 'B', et, ep, xt: r.time, xd: r.dt, xp: stop, reason: 'REV-SL', pnl: (stop - ep) * lot }); st = 'done'; break; }
       } else if (st === 'flat') {
         if (r.l <= refLow) { st = 'short'; ep = refLow; et = r.time; sl = refLow * (1 + slPct); }
       }
     }
     const last = ser[ser.length - 1];
-    if (last && st === 'short') out.push({ side: 'S', et, ep, xt: last.time, xp: last.p, reason: 'EOD', pnl: (ep - last.p) * lot });
-    if (last && st === 'long') out.push({ side: 'B', et, ep, xt: last.time, xp: last.p, reason: 'REV-EOD', pnl: (last.p - ep) * lot });
+    if (last && st === 'short') out.push({ side: 'S', et, ep, xt: last.time, xd: last.dt, xp: last.p, reason: 'EOD', pnl: (ep - last.p) * lot });
+    if (last && st === 'long') out.push({ side: 'B', et, ep, xt: last.time, xd: last.dt, xp: last.p, reason: 'REV-EOD', pnl: (last.p - ep) * lot });
     return out;
   };
 
@@ -91,13 +91,13 @@
       const r = ser[i];
       if (pendingRe) { pendingRe = false; inPos = true; ep = r.p; et = r.time; sl = ep * (1 + reSlPct); tag = 'SL-' + Math.round(reSlPct * 100) + '%'; continue; }
       if (inPos && r.h >= sl) {
-        out.push({ side: 'S', et, ep, xt: r.time, xp: sl, reason: tag, pnl: (ep - sl) * lot });
+        out.push({ side: 'S', et, ep, xt: r.time, xd: r.dt, xp: sl, reason: tag, pnl: (ep - sl) * lot });
         inPos = false;
         if (re < maxRe) { re++; pendingRe = true; } else break;
       }
     }
     const last = ser[ser.length - 1];
-    if (inPos) out.push({ side: 'S', et, ep, xt: last.time, xp: last.p, reason: 'EOD', pnl: (ep - last.p) * lot });
+    if (inPos) out.push({ side: 'S', et, ep, xt: last.time, xd: last.dt, xp: last.p, reason: 'EOD', pnl: (ep - last.p) * lot });
     return out;
   };
 
@@ -109,7 +109,7 @@
     const exp = SS.expFor(date, inst, ceS, p.expiryType); if (exp === null) return null;
     const ce = SS.leg(date, inst, ceS, exp, 'CE'), pe = SS.leg(date, inst, peS, exp, 'PE');
     if (!ce.length || !pe.length) return null;
-    return { atm, legs: [['CE', ce, ceS], ['PE', pe, peS]] };
+    return { atm, exp, legs: [['CE', ce, ceS], ['PE', pe, peS]] };
   }
 
   function dateList(p) {
@@ -117,11 +117,33 @@
     return Object.keys(GROUPED).sort().filter(d => (!f || d >= f) && (!t || d <= t));
   }
 
+  // Next trading day with data (within 6 calendar-sorted dates), from the FULL loaded list.
+  SS.nextDate = function (date) {
+    const all = Object.keys(GROUPED).sort(), i = all.indexOf(date);
+    return (i >= 0 && i + 1 < all.length) ? all[i + 1] : null;
+  };
+  // Trade window for one leg. Same day: (startM, exitM]. Carry (Next Day): rest of today to 15:30 + next
+  // trading day up to the carry exit (same strike + expiry, SL stays live overnight). On the contract's own
+  // expiry day there is nothing to carry into -> closes same day at the exit time (flat on expiry day).
+  // Returns null when carry is wanted but the next day's data is missing (day skipped, like the page engine).
+  SS.window = function (date, inst, strike, exp, side, ser, fromM, inclusive, p) {
+    const exitM = parseTime(p.exitTime), closeM = parseTime('15:30');
+    const after = r => inclusive ? r.m >= fromM : r.m > fromM;
+    const carry = p.carry === 'nextday' && !(exp && exp <= date);
+    if (!carry) return ser.filter(r => after(r) && r.m <= exitM).map(r => ({ ...r, dt: date }));
+    const nd = SS.nextDate(date); if (!nd) return null;
+    const cx = parseTime(p.carryExitTime || p.exitTime);
+    const d2 = SS.leg(nd, inst, strike, exp, side).filter(r => r.m <= cx);
+    if (!d2.length) return null;
+    return ser.filter(r => after(r) && r.m <= closeM).map(r => ({ ...r, dt: date }))
+      .concat(d2.map(r => ({ ...r, m: r.m + 1440, dt: nd })));
+  };
+
   function finish(trades, dailyPnl, p) { return { trades, dailyPnl, costs: SS.costOf(trades, p), carrySkips: 0 }; }
   const DOW = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
   SS.runS2 = function (p) {
-    const trades = [], dailyPnl = [];
+    const trades = [], dailyPnl = []; let skips = 0;
     const refM = parseTime(p.refTime || '09:20'), exitM = parseTime(p.exitTime), openM = parseTime('09:15');
     for (const date of dateList(p)) for (const inst of SS.instsFor(date, p)) {
       if (!SPECS[inst]) continue;
@@ -133,20 +155,21 @@
           if (p.refMode === 'window' ? (r.m >= openM && r.m <= refM) : (r.m === refM)) { if (refLow === null || r.l < refLow) refLow = r.l; }
         }
         if (refLow === null || !(refLow > 0)) continue;
-        const win = ser.filter(r => r.m > refM && r.m <= exitM);
+        const win = SS.window(date, inst, strike, L.exp, nm, ser, refM, false, p);
+        if (win === null) { skips++; continue; }
         if (!win.length) continue;
         for (const t of SS.s2Leg(win, refLow, p.slPct, p.revMode || 'reflow', lot))
-          dt.push({ ...t, date, exitDate: date, instrument: inst, leg: nm + (t.side === 'B' ? ' (rev BUY)' : ''), strike });
+          dt.push({ ...t, date, exitDate: t.xd || date, instrument: inst, leg: nm + (t.side === 'B' ? ' (rev BUY)' : ''), strike });
       }
       if (!dt.length) continue;
       trades.push(...dt);
       dailyPnl.push({ date, dow: DOW[(new Date(date).getDay() + 6) % 7], instrument: inst, atm: L.atm, pnl: dt.reduce((s, t) => s + t.pnl, 0), nTrades: dt.length, slHits: dt.filter(t => t.reason === 'SL').length });
     }
-    return finish(trades, dailyPnl, p);
+    const res = finish(trades, dailyPnl, p); res.carrySkips = skips; return res;
   };
 
   SS.runS3 = function (p) {
-    const trades = [], dailyPnl = [];
+    const trades = [], dailyPnl = []; let skips = 0;
     const entM = parseTime(p.entryTime), exitM = parseTime(p.exitTime), openM = parseTime('09:15');
     for (const date of dateList(p)) for (const inst of SS.instsFor(date, p)) {
       if (!SPECS[inst]) continue;
@@ -155,16 +178,17 @@
       for (const [nm, ser, strike] of L.legs) {
         let dh = null;
         for (const r of ser) if (r.m >= openM && r.m <= entM) { if (dh === null || r.h > dh) dh = r.h; }
-        const win = ser.filter(r => r.m >= entM && r.m <= exitM);
+        const win = SS.window(date, inst, strike, L.exp, nm, ser, entM, true, p);
+        if (win === null) { skips++; continue; }
         if (dh === null || win.length < 2 || win[0].m !== entM) continue;
         for (const t of SS.s3Leg(win, dh, p.reSlPct, p.maxReentries, lot))
-          dt.push({ ...t, date, exitDate: date, instrument: inst, leg: nm, strike });
+          dt.push({ ...t, date, exitDate: t.xd || date, instrument: inst, leg: nm, strike });
       }
       if (!dt.length) continue;
       trades.push(...dt);
       dailyPnl.push({ date, dow: DOW[(new Date(date).getDay() + 6) % 7], instrument: inst, atm: L.atm, pnl: dt.reduce((s, t) => s + t.pnl, 0), nTrades: dt.length, slHits: dt.filter(t => /^SL/.test(t.reason)).length });
     }
-    return finish(trades, dailyPnl, p);
+    const res = finish(trades, dailyPnl, p); res.carrySkips = skips; return res;
   };
 
   // ---------- grid helpers ----------
@@ -174,9 +198,9 @@
 
   // S1 fast grid: same-day, no re-entry. P&L per leg = SL hit ? ep - SL : ep - exitClose.
   // Uses suffix max of highs after the entry bar, so each (time, SL) cell is O(1) per day/leg.
-  SS.gridS1 = function (p, times, sls) {
-    const exitM = parseTime(p.exitTime);
-    const cells = times.map(() => sls.map(newCell));
+  SS.gridS1 = function (p, times, sls, wantDaily) {
+    const DL = dateList(p), DI = {}; DL.forEach((d, i) => DI[d] = i);
+    const cells = times.map(() => sls.map(() => { const c = newCell(); if (wantDaily) c.daily = new Float32Array(DL.length); return c; }));
     const perTradeCost = inst => p.brokerage * p.lots + p.slippage * (SPECS[inst] ? SPECS[inst].lot : 0) * p.lots;
     for (const date of dateList(p)) {
       const insts = SS.instsFor(date, p);
@@ -189,17 +213,21 @@
         const getLeg = (strike, side) => {
           const k = strike + side; if (prep[k]) return prep[k];
           const exp = SS.expFor(date, inst, strike, p.expiryType);
-          const ser = exp === null ? [] : SS.leg(date, inst, strike, exp, side).filter(r => r.m <= exitM);
+          let ser = [];
+          if (exp !== null) {
+            const raw = SS.leg(date, inst, strike, exp, side);
+            ser = SS.window(date, inst, strike, exp, side, raw, -1, true, p) || [];   // carry-aware (whole day; entry picked below)
+          }
           const n = ser.length, suf = new Array(n + 1); suf[n] = -Infinity;
           for (let i = n - 1; i >= 0; i--) suf[i] = Math.max(suf[i + 1], ser[i].h);
-          const idx = {}; ser.forEach((r, i) => idx[r.m] = i);
+          const idx = {}; ser.forEach((r, i) => { if (r.dt === date) idx[r.m] = i; });
           return (prep[k] = { ser, suf, idx });
         };
         for (let ti = 0; ti < times.length; ti++) {
           const tm = times[ti], tstr = minToHHMM(tm);
           const atm = SS.atmAt(date, inst, tstr); if (atm === null) continue;
           const legs = [getLeg(atm + (p.ceOffset || 0) * spec.step, 'CE'), getLeg(atm + (p.peOffset || 0) * spec.step, 'PE')];
-          const ok = legs.every(L => L.idx[tm] != null && L.idx[tm] < L.ser.length - 1);
+          const ok = legs.every(L => L.idx[tm] != null && L.idx[tm] < L.ser.length - 1 && L.ser[L.idx[tm]].dt === date);
           if (!ok) continue;
           any = true;
           for (const L of legs) {
@@ -214,13 +242,14 @@
       }
       if (!any) continue;
       for (let ti = 0; ti < times.length; ti++) for (let si = 0; si < sls.length; si++)
-        if (dayP[ti][si][1]) addDay(cells[ti][si], dayP[ti][si][0], dayP[ti][si][1]);
+        if (dayP[ti][si][1]) { addDay(cells[ti][si], dayP[ti][si][0], dayP[ti][si][1]); if (wantDaily) cells[ti][si].daily[DI[date]] = dayP[ti][si][0]; }
     }
     return cells;
   };
 
   // S2 grid (ref time x SL%): brute force via the S2 engine with cached series.
-  SS.gridS2 = async function (p, times, sls, onProg) {
+  SS.gridS2 = async function (p, times, sls, onProg, wantDaily) {
+    const DL = dateList(p), DI = {}; DL.forEach((d, i) => DI[d] = i);
     const cells = [];
     for (let ti = 0; ti < times.length; ti++) {
       const row = [];
@@ -228,7 +257,8 @@
         const r = SS.runS2({ ...p, refTime: minToHHMM(times[ti]), slPct: sls[si] });
         const c = newCell(); const byDay = {};
         for (const t of r.trades) { const k = t.date; byDay[k] = byDay[k] || [0, 0]; byDay[k][0] += t.pnl - SS.costOf([t], p); byDay[k][1]++; }
-        for (const d of Object.keys(byDay).sort()) addDay(c, byDay[d][0], byDay[d][1]);
+        if (wantDaily) c.daily = new Float32Array(DL.length);
+        for (const d of Object.keys(byDay).sort()) { addDay(c, byDay[d][0], byDay[d][1]); if (wantDaily && DI[d] != null) c.daily[DI[d]] = byDay[d][0]; }
         row.push(c);
       }
       cells.push(row);
@@ -245,6 +275,51 @@
       return s / n;
     }));
   };
+  SS.dateList = dateList;
+
+  // ---------- walk-forward ----------
+  // Rolls: pick on the last trainM months, trade the next testM months, roll by testM. Compares:
+  //   zoneRoll  = top-N cells by plateau, re-picked every fold (capital split equally -> average of N)
+  //   bestRoll  = single best cell by raw train net, re-picked every fold ("switch to whatever worked")
+  //   zoneFixed = top-N zone picked on the FIRST train window, never changed
+  //   bestFixed = single best from the FIRST train window, never changed
+  const addMonths = (d, m) => { const t = new Date(d + 'T00:00:00Z'); t.setUTCMonth(t.getUTCMonth() + m); return t.toISOString().slice(0, 10); };
+  SS.walkForward = function (cells, dates, times, sls, o) {
+    const nT = times.length, nS = sls.length, lab = (i, j) => minToHHMM(times[i]) + '/' + Math.round(sls[j] * 100) + '%';
+    const folds = [], series = { zoneRoll: [], bestRoll: [], zoneFixed: [], bestFixed: [] }, sdates = [];
+    let testStart = addMonths(dates[0], o.trainM), fixedZone = null, fixedBest = null;
+    while (testStart <= dates[dates.length - 1]) {
+      const trainStart = addMonths(testStart, -o.trainM), testEnd = addMonths(testStart, o.testM);
+      const tr = [], te = [];
+      dates.forEach((d, k) => { if (d >= trainStart && d < testStart) tr.push(k); else if (d >= testStart && d < testEnd) te.push(k); });
+      if (tr.length >= 20 && te.length) {
+        const net = [];
+        for (let i = 0; i < nT; i++) { const row = []; for (let j = 0; j < nS; j++) { let s = 0; const a = cells[i][j].daily; for (const k of tr) s += a[k]; row.push({ net: s }); } net.push(row); }
+        const pl = SS.plateau(net), all = [];
+        for (let i = 0; i < nT; i++) for (let j = 0; j < nS; j++) all.push({ i, j, net: net[i][j].net, pl: pl[i][j] });
+        const zone = [...all].sort((a, b) => b.pl - a.pl).slice(0, o.topN);
+        const best = [...all].sort((a, b) => b.net - a.net)[0];
+        if (!fixedZone) { fixedZone = zone; fixedBest = best; }
+        const avg = (set, k) => set.reduce((s, c) => s + cells[c.i][c.j].daily[k], 0) / set.length;
+        const f = { trainStart, testStart, testEnd: dates[te[te.length - 1]], zone: zone.map(c => lab(c.i, c.j)), best: lab(best.i, best.j), pnl: { zoneRoll: 0, bestRoll: 0, zoneFixed: 0, bestFixed: 0 } };
+        for (const k of te) {
+          const v = { zoneRoll: avg(zone, k), bestRoll: cells[best.i][best.j].daily[k], zoneFixed: avg(fixedZone, k), bestFixed: cells[fixedBest.i][fixedBest.j].daily[k] };
+          for (const key in v) { series[key].push(v[key]); f.pnl[key] += v[key]; }
+          sdates.push(dates[k]);
+        }
+        folds.push(f);
+      }
+      testStart = testEnd;
+    }
+    const stats = {};
+    for (const key in series) {
+      let cum = 0, peak = 0, dd = 0; const curve = [];
+      for (const v of series[key]) { cum += v; if (cum > peak) peak = cum; dd = Math.max(dd, peak - cum); curve.push(cum); }
+      stats[key] = { net: cum, dd, curve, posFolds: folds.filter(f => f.pnl[key] > 0).length };
+    }
+    return { folds, stats, sdates, fixedZone: fixedZone ? fixedZone.map(c => lab(c.i, c.j)) : [], fixedBest: fixedBest ? lab(fixedBest.i, fixedBest.j) : '' };
+  };
+
   SS.rng = rng;
   root.SellerStrats = SS;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -281,7 +356,9 @@
   const sweepMode = document.getElementById('sweepMode');
   sweepMode.insertAdjacentHTML('beforeend',
     '<option value="gridS1">S1 Time-Based — grid: entry time × SL%</option>' +
-    '<option value="gridS2">S2 Sell-Below-Low — grid: ref time × SL%</option>');
+    '<option value="gridS2">S2 Sell-Below-Low — grid: ref time × SL%</option>' +
+    '<option value="wfS1">S1 — walk-forward: re-pick zone every N months vs never change</option>' +
+    '<option value="wfS2">S2 — walk-forward: re-pick zone every N months vs never change</option>');
   sweepMode.insertAdjacentHTML('afterend', `
     <div id="gridFields" style="display:none;margin-top:6px">
       <div class="time-row"><label style="font-weight:400;font-size:12px;flex:0 0 auto">Time from</label><input type="text" id="gridFrom" value="09:16" style="flex:1">
@@ -289,9 +366,15 @@
       <div class="time-row" style="margin-top:4px"><label style="font-weight:400;font-size:12px;flex:0 0 auto">SL% from</label><input type="number" id="gridSlMin" value="15" style="flex:1">
       <label style="font-weight:400;font-size:12px;flex:0 0 auto">to</label><input type="number" id="gridSlMax" value="60" style="flex:1">
       <label style="font-weight:400;font-size:12px;flex:0 0 auto">step</label><input type="number" id="gridSlStep" value="1" min="1" style="flex:1"></div>
-      <span style="font-size:11px;color:#6c7a89">Time step = "step min" above. S1 grid: same-day, no re-entry. S2 grid is slower — keep it ~09:16–10:30.</span>
+      <div class="time-row wfOnly" style="margin-top:4px"><label style="font-weight:400;font-size:12px;flex:0 0 auto">Train (months)</label><input type="number" id="wfTrain" value="12" min="1" style="flex:1">
+      <label style="font-weight:400;font-size:12px;flex:0 0 auto">Trade (months)</label><input type="number" id="wfTest" value="3" min="1" style="flex:1">
+      <label style="font-weight:400;font-size:12px;flex:0 0 auto">Zone size</label><input type="number" id="wfTop" value="15" min="1" style="flex:1"></div>
+      <span style="font-size:11px;color:#6c7a89">Time step = "step min" above. Honors Same Day / Next Day carry. S1 grid: no re-entry. S2 is slower — keep it ~09:16–10:30. Walk-forward needs dates longer than Train + Trade.</span>
     </div>`);
-  const syncGrid = () => { document.getElementById('gridFields').style.display = /^grid/.test(sweepMode.value) ? 'block' : 'none'; };
+  const syncGrid = () => {
+    document.getElementById('gridFields').style.display = /^(grid|wf)/.test(sweepMode.value) ? 'block' : 'none';
+    document.querySelectorAll('#gridFields .wfOnly').forEach(el => el.style.display = /^wf/.test(sweepMode.value) ? 'flex' : 'none');
+  };
   sweepMode.addEventListener('change', syncGrid);
 
   sel.addEventListener('change', () => {
@@ -311,10 +394,6 @@
     } else if (v === 'time_based') {
       sweepMode.value = 'gridS1';
     }
-    if (v === 'sbl_reverse' || v === 'dayhigh_straddle') {
-      const sd = document.querySelector('input[name=carry][value=same]'); if (sd) sd.checked = true;
-      const cw = document.getElementById('carryExitWrap'); if (cw) cw.style.display = 'none';
-    }
     syncGrid();
   });
   try { const sv = localStorage.getItem('bt_strategy'); if (sv === 'sbl_reverse' || sv === 'dayhigh_straddle') { sel.value = sv; sel.dispatchEvent(new Event('change')); } } catch (e) {}
@@ -325,7 +404,6 @@
     p.refMode = document.getElementById('s2RefMode').value;
     p.revMode = document.getElementById('s2RevMode').value;
     p.reSlPct = parseInt(document.getElementById('s3ReSl').value) / 100;
-    p.carry = 'same';
     return p;
   }
   const status = t => { document.getElementById('status').textContent = t; };
@@ -354,7 +432,7 @@
   document.addEventListener('click', async e => {
     if (!e.target.closest || !e.target.closest('#sweepBtn')) return;
     const mode = sweepMode.value;
-    if (!/^grid/.test(mode)) return;
+    if (!/^(grid|wf)/.test(mode)) return;
     e.stopPropagation(); e.preventDefault();
     const p = params();
     const step = Math.max(1, parseInt(document.getElementById('sweepStep').value) || 1);
@@ -369,13 +447,41 @@
     status(`Running ${times.length * sls.length} combinations…`);
     await new Promise(r => setTimeout(r, 30));
     try {
-      const cells = (mode === 'gridS1') ? SS.gridS1(p, times, sls)
-        : await SS.gridS2(p, times, sls, f => status(`S2 grid… ${Math.round(f * 100)}%`));
-      renderGrid(cells, times, sls, mode, p);
+      const wf = /^wf/.test(mode), s1 = /S1$/.test(mode);
+      const cells = s1 ? SS.gridS1(p, times, sls, wf)
+        : await SS.gridS2(p, times, sls, f => status(`S2 grid… ${Math.round(f * 100)}%`), wf);
+      if (wf) {
+        const o = { trainM: Math.max(1, +document.getElementById('wfTrain').value || 12), testM: Math.max(1, +document.getElementById('wfTest').value || 3), topN: Math.max(1, +document.getElementById('wfTop').value || 15) };
+        renderWF(SS.walkForward(cells, SS.dateList(p), times, sls, o), o, mode, p);
+      } else renderGrid(cells, times, sls, mode === 'gridS1' ? 'gridS1' : 'gridS2', p);
       status(`Grid done · ${times.length}×${sls.length} = ${times.length * sls.length} combos · ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     } catch (err) { console.error(err); status('Error: ' + err.message); }
     SS.resetCache();
   }, true);
+
+  function renderWF(r, o, mode, p) {
+    const main = document.getElementById('main');
+    if (!r.folds.length) { main.innerHTML = `<div class="empty"><h2>Not enough history</h2><p>Pick a date range longer than ${o.trainM} + ${o.testM} months.</p></div>`; return; }
+    const NAMES = { zoneRoll: `Zone of ${o.topN}, re-picked every ${o.testM}M`, bestRoll: `Single best, switched every ${o.testM}M (chasing)`, zoneFixed: `Zone of ${o.topN} from first ${o.trainM}M, never changed`, bestFixed: 'Single best from first window, never changed' };
+    const COL = { zoneRoll: '#1a9850', bestRoll: '#d62728', zoneFixed: '#1f3a5f', bestFixed: '#f39c12' };
+    const keys = Object.keys(NAMES).sort((a, b) => r.stats[b].net - r.stats[a].net);
+    const rows = keys.map((k, n) => { const s = r.stats[k]; return `<tr${n === 0 ? ' style="background:#eaf8ee;font-weight:600"' : ''}><td><span style="display:inline-block;width:10px;height:10px;background:${COL[k]};margin-right:6px"></span>${NAMES[k]}</td><td class="right ${s.net > 0 ? 'green' : 'red'}">${fmt(s.net)}</td><td class="right red">${s.dd ? fmt(-s.dd) : fmt(0)}</td><td class="center">${s.dd > 0 ? (s.net / s.dd).toFixed(2) : '∞'}</td><td class="center">${s.posFolds}/${r.folds.length}</td></tr>`; }).join('');
+    const frows = r.folds.map(f => `<tr><td>${fmtD(f.testStart)} → ${fmtD(f.testEnd)}</td><td style="font-size:11px">${f.zone.slice(0, 6).join(', ')}${f.zone.length > 6 ? ' …' : ''}</td><td>${f.best}</td>` +
+      ['zoneRoll', 'bestRoll', 'zoneFixed', 'bestFixed'].map(k => `<td class="right ${f.pnl[k] > 0 ? 'green' : 'red'}">${fmt(f.pnl[k])}</td>`).join('') + '</tr>').join('');
+    main.innerHTML = `
+      <h2 style="margin:4px 0">${/S1$/.test(mode) ? 'S1 Time-Based' : 'S2 Sell-Below-Low'} — walk-forward (train ${o.trainM}M → trade ${o.testM}M, rolling)</h2>
+      <p style="font-size:12px;color:#6c7a89">Only out-of-sample days are counted (each period is traded with settings chosen on the months BEFORE it). ${p.carry === 'nextday' ? 'Next-Day carry' : 'Same-day'} · net of costs · 1 lot total (zones split it equally). First zone: ${r.fixedZone.slice(0, 8).join(', ')}${r.fixedZone.length > 8 ? ' …' : ''}</p>
+      <table><thead><tr><th>Approach</th><th class="right">Net (out-of-sample)</th><th class="right">Max DD</th><th class="center">Net/DD</th><th class="center">Profitable periods</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="chart-wrap" style="height:320px;margin-top:12px"><canvas id="wfChart"></canvas></div>
+      <h3 style="margin:12px 0 6px">Each period</h3>
+      <div style="overflow:auto;max-height:420px"><table><thead><tr><th>Traded period</th><th>Zone picked (first 6)</th><th>Single best</th><th class="right">Zone re-pick</th><th class="right">Best switch</th><th class="right">Zone fixed</th><th class="right">Best fixed</th></tr></thead><tbody>${frows}</tbody></table></div>`;
+    if (window._wfChart) window._wfChart.destroy();
+    window._wfChart = new Chart(document.getElementById('wfChart').getContext('2d'), {
+      type: 'line',
+      data: { labels: r.sdates.map(fmtD), datasets: Object.keys(NAMES).map(k => ({ label: NAMES[k], data: r.stats[k].curve, borderColor: COL[k], backgroundColor: COL[k], pointRadius: 0, borderWidth: 2 })) },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { title: { display: true, text: 'Out-of-sample equity (₹)' } } }
+    });
+  }
 
   function renderGrid(cells, times, sls, mode, p) {
     const plat = SS.plateau(cells);
