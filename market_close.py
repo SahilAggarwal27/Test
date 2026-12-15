@@ -87,7 +87,7 @@ def send(cfg, text):
     ok = 0
     for to in [x.strip() for x in cfg["to"].split(",") if x.strip()]:
         body = json.dumps({"to_number": to, "type": "text", "message": text}).encode()
-        rq = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "x-maytapi-key": cfg["token"]})
+        rq = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA, "x-maytapi-key": cfg["token"]})
         try:
             with urllib.request.urlopen(rq, timeout=30) as r: res = json.loads(r.read().decode() or "{}")
             print("sent ->", to[-4:].rjust(len(to), "*"), "ok" if res.get("success", True) else res); ok += 1
