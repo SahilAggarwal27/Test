@@ -16,4 +16,4 @@ engine = Engine(cfg, DB(str(BASE / "trader.db")), Alerts(cfg))
 app = create_app(engine)
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=cfg["port"])
+    uvicorn.run(app, host="127.0.0.1", port=cfg["port"])
