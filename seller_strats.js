@@ -320,6 +320,56 @@
     return { folds, stats, sdates, fixedZone: fixedZone ? fixedZone.map(c => lab(c.i, c.j)) : [], fixedBest: fixedBest ? lab(fixedBest.i, fixedBest.j) : '' };
   };
 
+  // ---------- portfolio + overlap ----------
+  // One line per strategy:  S1 09:23 32 | S2 09:20 31 | S3 09:20 18 Tue | RB 09:20-10:05   (optional: x2 = lots, Mon..Fri = days only)
+  const DAYN = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4 };
+  SS.parseLine = function (line) {
+    const t = line.trim().split(/\s+/).filter(Boolean); if (!t.length || /^(#|\/\/)/.test(t[0])) return null;
+    const kind = t[0].toUpperCase(), o = { kind, name: line.trim(), lots: 1, days: null };
+    for (const x of t.slice(1)) {
+      const lx = x.toLowerCase();
+      if (/^x\d+$/.test(lx)) o.lots = +lx.slice(1);
+      else if (lx.slice(0, 3) in DAYN) (o.days = o.days || []).push(DAYN[lx.slice(0, 3)]);
+      else if (/^\d{1,2}:\d{2}-\d{1,2}:\d{2}$/.test(x)) { const [a, b] = x.split('-'); o.refStart = a.padStart(5, '0'); o.refEnd = b.padStart(5, '0'); }
+      else if (/^\d{1,2}:\d{2}$/.test(x)) o.time = x.padStart(5, '0');
+      else if (/^\d+(\.\d+)?%?$/.test(x)) o.pct = parseFloat(x) / 100;
+    }
+    if (!['S1', 'S2', 'S3', 'RB'].includes(kind)) return { ...o, error: 'unknown type (use S1, S2, S3 or RB)' };
+    return o;
+  };
+  // daily NET pnl by date (costs spread per trade) for one strategy line
+  SS.runLine = function (base, o) {
+    const p = { ...base, lots: (base.lots || 1) * o.lots };
+    if (o.days) { const dm = {}; for (const d of o.days) if (d in base.dayMap) dm[d] = base.dayMap[d]; p.dayMap = dm; p.autoExpiry = false; }
+    let r;
+    if (o.kind === 'S1') r = runBacktest({ ...p, strategy: 'time_based', entryTime: o.time || p.entryTime, slPct: o.pct != null ? o.pct : p.slPct });
+    else if (o.kind === 'S2') r = SS.runS2({ ...p, refTime: o.time || '09:20', slPct: o.pct != null ? o.pct : 0.31 });
+    else if (o.kind === 'S3') r = SS.runS3({ ...p, entryTime: o.time || p.entryTime, reSlPct: o.pct != null ? o.pct : 0.18, maxReentries: p.maxReentries || 1 });
+    else r = runBacktest({ ...p, strategy: 'breakdown', refStart: o.refStart || '09:20', refEnd: o.refEnd || '10:05', reentryMode: 'original', reentrySL: 'samesl', maxReentries: 50, carry: 'nextday', rbExpMode: 'flat1500' });
+    const per = r.trades.length ? (r.costs || 0) / r.trades.length : 0, daily = {};
+    for (const d of r.dailyPnl) daily[d.date] = (daily[d.date] || 0) + d.pnl - per * (d.nTrades || 0);
+    return daily;
+  };
+  const ddOf = arr => { let c = 0, pk = 0, dd = 0; const curve = arr.map(v => { c += v; if (c > pk) pk = c; dd = Math.max(dd, pk - c); return c; }); return { net: c, dd, curve }; };
+  SS.overlap = function (list) {
+    const dates = [...new Set(list.flatMap(x => Object.keys(x.daily)))].sort();
+    const M = list.map(x => dates.map(d => x.daily[d] || 0));
+    const per = list.map((x, i) => { const s = ddOf(M[i]); const act = M[i].filter(v => v !== 0); return { ...s, name: x.name, days: act.length, wins: act.filter(v => v > 0).length, worst: Math.min(0, ...M[i]) }; });
+    const comb = dates.map((d, k) => M.reduce((s, a) => s + a[k], 0));
+    const combined = ddOf(comb);
+    const n = list.length, both = [], corr = [];
+    for (let i = 0; i < n; i++) { both.push([]); corr.push([]); for (let j = 0; j < n; j++) {
+      let b = 0, e = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, m = 0;
+      for (let k = 0; k < dates.length; k++) { const x = M[i][k], y = M[j][k];
+        if (x < 0 && y < 0) b++; if (x < 0 || y < 0) e++;
+        if (x !== 0 || y !== 0) { m++; sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; } }
+      both[i].push(e ? b / e : 0);
+      const den = Math.sqrt((m * sxx - sx * sx) * (m * syy - sy * sy)); corr[i].push(den ? (m * sxy - sx * sy) / den : 0);
+    } }
+    const worst = dates.map((d, k) => ({ d, v: comb[k], parts: M.map(a => a[k]) })).sort((a, b) => a.v - b.v).slice(0, 10);
+    return { dates, per, combined, both, corr, worst, sumDD: per.reduce((s, x) => s + x.dd, 0), worstSum: per.reduce((s, x) => s + x.worst, 0), worstComb: Math.min(0, ...comb) };
+  };
+
   SS.rng = rng;
   root.SellerStrats = SS;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -358,7 +408,8 @@
     '<option value="gridS1">S1 Time-Based — grid: entry time × SL%</option>' +
     '<option value="gridS2">S2 Sell-Below-Low — grid: ref time × SL%</option>' +
     '<option value="wfS1">S1 — walk-forward: re-pick zone every N months vs never change</option>' +
-    '<option value="wfS2">S2 — walk-forward: re-pick zone every N months vs never change</option>');
+    '<option value="wfS2">S2 — walk-forward: re-pick zone every N months vs never change</option>' +
+    '<option value="portfolio">Portfolio — run several strategies together + overlap check</option>');
   sweepMode.insertAdjacentHTML('afterend', `
     <div id="gridFields" style="display:none;margin-top:6px">
       <div class="time-row"><label style="font-weight:400;font-size:12px;flex:0 0 auto">Time from</label><input type="text" id="gridFrom" value="09:16" style="flex:1">
@@ -370,10 +421,20 @@
       <label style="font-weight:400;font-size:12px;flex:0 0 auto">Trade (months)</label><input type="number" id="wfTest" value="3" min="1" style="flex:1">
       <label style="font-weight:400;font-size:12px;flex:0 0 auto">Zone size</label><input type="number" id="wfTop" value="15" min="1" style="flex:1"></div>
       <span style="font-size:11px;color:#6c7a89">Time step = "step min" above. Honors Same Day / Next Day carry. S1 grid: no re-entry. S2 is slower — keep it ~09:16–10:30. Walk-forward needs dates longer than Train + Trade.</span>
+    </div>
+    <div id="pfFields" style="display:none;margin-top:6px">
+      <label style="font-size:12px">One strategy per line (uses dates, costs, lots, Same/Next-Day carry from above)</label>
+      <textarea id="pfLines" rows="7" style="width:100%;font-family:monospace;font-size:12px">S1 09:23 32
+S1 09:33 23
+S2 09:20 31
+S3 09:20 18 Tue
+RB 09:20-10:05</textarea>
+      <span style="font-size:11px;color:#6c7a89">S1 time SL% · S2 ref-time SL% · S3 entry re-entry-SL% · RB window (your live 10:05 rules). Add x2 for 2 lots, Mon/Tue/… to trade only those days.</span>
     </div>`);
   const syncGrid = () => {
     document.getElementById('gridFields').style.display = /^(grid|wf)/.test(sweepMode.value) ? 'block' : 'none';
     document.querySelectorAll('#gridFields .wfOnly').forEach(el => el.style.display = /^wf/.test(sweepMode.value) ? 'flex' : 'none');
+    document.getElementById('pfFields').style.display = sweepMode.value === 'portfolio' ? 'block' : 'none';
   };
   sweepMode.addEventListener('change', syncGrid);
 
@@ -428,6 +489,29 @@
     }, 30);
   }, true);
 
+  // intercept Sweep for the portfolio mode
+  document.addEventListener('click', async e => {
+    if (!e.target.closest || !e.target.closest('#sweepBtn') || sweepMode.value !== 'portfolio') return;
+    e.stopPropagation(); e.preventDefault();
+    const p = params();
+    const lines = document.getElementById('pfLines').value.split('\n').map(SS.parseLine).filter(Boolean);
+    const bad = lines.find(o => o.error); if (bad) { status('Line "' + bad.name + '": ' + bad.error); return; }
+    if (lines.length < 2) { status('Add at least 2 strategy lines.'); return; }
+    status('Loading…');
+    await ensureRangeLoaded(p.dateFrom, p.dateTo);
+    if (!GROUPED) { status('No data loaded.'); return; }
+    const list = [];
+    for (let i = 0; i < lines.length; i++) {
+      status(`Running ${i + 1}/${lines.length}: ${lines[i].name}…`);
+      await new Promise(r => setTimeout(r, 20));
+      try { SS.resetCache(); list.push({ name: lines[i].name, daily: SS.runLine(p, lines[i]) }); }
+      catch (err) { console.error(err); status('Error in "' + lines[i].name + '": ' + err.message); return; }
+    }
+    SS.resetCache();
+    renderPF(SS.overlap(list), p);
+    status(`Portfolio done · ${list.length} strategies`);
+  }, true);
+
   // intercept Sweep for the grid modes
   document.addEventListener('click', async e => {
     if (!e.target.closest || !e.target.closest('#sweepBtn')) return;
@@ -458,6 +542,45 @@
     } catch (err) { console.error(err); status('Error: ' + err.message); }
     SS.resetCache();
   }, true);
+
+  function renderPF(r, p) {
+    const main = document.getElementById('main'), cap = p.capital || 200000;
+    if (!r.dates.length) { main.innerHTML = '<div class="empty"><h2>No trades</h2><p>Check dates / trading days.</p></div>'; return; }
+    const pc = v => ' <span style="font-size:11px;opacity:.6">(' + (v / cap * 100).toFixed(1) + '%)</span>';
+    const COLS = ['#1F3864', '#e67e22', '#16a085', '#8e44ad', '#c0392b', '#2980b9', '#7f8c8d', '#d35400', '#27ae60', '#f1c40f'];
+    const rows = r.per.map((x, i) => `<tr><td><span style="display:inline-block;width:10px;height:10px;background:${COLS[i % COLS.length]};margin-right:6px"></span>${x.name}</td><td class="right ${x.net > 0 ? 'green' : 'red'}">${fmt(x.net)}${pc(x.net)}</td><td class="right red">${x.dd ? fmt(-x.dd) : fmt(0)}</td><td class="right red">${fmt(x.worst)}</td><td class="center">${x.days ? (x.wins / x.days * 100).toFixed(0) : 0}%</td><td class="center">${x.days}</td></tr>`).join('');
+    const c = r.combined, saved = r.sumDD - c.dd;
+    const shade = v => `rgba(214,39,40,${Math.min(0.85, v * 1.4)})`;
+    const short = s => s.length > 18 ? s.slice(0, 18) + '…' : s;
+    const mHead = '<tr><th></th>' + r.per.map(x => `<th style="font-size:10px;padding:3px">${short(x.name)}</th>`).join('') + '</tr>';
+    const mBody = r.per.map((x, i) => `<tr><td style="font-size:11px;white-space:nowrap">${short(x.name)}</td>` + r.per.map((y, j) => i === j ? '<td style="background:#e5e7eb"></td>'
+      : `<td class="center" title="correlation ${r.corr[i][j].toFixed(2)}" style="background:${shade(r.both[i][j])};color:${r.both[i][j] > 0.45 ? '#fff' : '#111'}">${(r.both[i][j] * 100).toFixed(0)}%</td>`).join('') + '</tr>').join('');
+    const wRows = r.worst.map(w => `<tr><td>${fmtD(w.d)}</td><td class="right red">${fmt(w.v)}</td>` + w.parts.map(v => `<td class="right ${v < 0 ? 'red' : v > 0 ? 'green' : ''}">${v ? fmt(v) : '—'}</td>`).join('') + '</tr>').join('');
+    main.innerHTML = `
+      <h2 style="margin:4px 0">Portfolio — ${r.per.length} strategies together</h2>
+      <p style="font-size:12px;color:#6c7a89">${fmtD(p.dateFrom)} → ${fmtD(p.dateTo)} · ${p.carry === 'nextday' ? 'Next-Day carry' : 'Same-day'} (RB always as traded live) · net of costs · P&L booked on the entry day</p>
+      <div class="dash-grid">
+        <div class="card ${c.net >= 0 ? 'pos' : 'neg'}"><div class="t">Combined net</div><div class="v">${fmt(c.net)}</div><div class="sub2">${(c.net / cap * 100).toFixed(1)}% of capital</div></div>
+        <div class="card neg"><div class="t">Combined max drawdown</div><div class="v">${fmt(-c.dd)}</div><div class="sub2">vs ${fmt(-r.sumDD)} if all fell together</div></div>
+        <div class="card ${saved > 0 ? 'pos' : 'neg'}"><div class="t">Drawdown saved by mixing</div><div class="v">${r.sumDD ? (saved / r.sumDD * 100).toFixed(0) : 0}%</div><div class="sub2">${fmt(saved)}</div></div>
+        <div class="card neg"><div class="t">Worst single day</div><div class="v">${fmt(r.worstComb)}</div><div class="sub2">vs ${fmt(r.worstSum)} if every worst day landed together</div></div>
+      </div>
+      <table><thead><tr><th>Strategy</th><th class="right">Net</th><th class="right">Max DD</th><th class="right">Worst day</th><th class="center">Win%</th><th class="center">Days</th></tr></thead><tbody>${rows}
+        <tr style="font-weight:700;background:#eef3f8"><td>Combined</td><td class="right ${c.net > 0 ? 'green' : 'red'}">${fmt(c.net)}${pc(c.net)}</td><td class="right red">${c.dd ? fmt(-c.dd) : fmt(0)}</td><td class="right red">${fmt(r.worstComb)}</td><td></td><td class="center">${r.dates.length}</td></tr></tbody></table>
+      <h3 style="margin:14px 0 4px">Overlap — of the days either one lost, % when BOTH lost</h3>
+      <p style="font-size:12px;color:#6c7a89">Low (light) = they protect each other. High (dark red) = basically the same bet, adds risk. Hover a cell for correlation of daily P&L.</p>
+      <div style="overflow:auto"><table style="width:auto">${mHead}${mBody}</table></div>
+      <div class="chart-wrap" style="height:320px;margin-top:12px"><canvas id="pfChart"></canvas></div>
+      <h3 style="margin:14px 0 4px">10 worst combined days</h3>
+      <div style="overflow:auto"><table><thead><tr><th>Date</th><th class="right">Combined</th>${r.per.map(x => `<th class="right" style="font-size:10px">${short(x.name)}</th>`).join('')}</tr></thead><tbody>${wRows}</tbody></table></div>`;
+    if (window._pfChart) window._pfChart.destroy();
+    window._pfChart = new Chart(document.getElementById('pfChart').getContext('2d'), {
+      type: 'line',
+      data: { labels: r.dates.map(fmtD), datasets: [{ label: 'Combined', data: c.curve, borderColor: '#111', borderWidth: 3, pointRadius: 0 }]
+        .concat(r.per.map((x, i) => ({ label: x.name, data: x.curve, borderColor: COLS[i % COLS.length], borderWidth: 1.5, pointRadius: 0 }))) },
+      options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { title: { display: true, text: 'Equity — each strategy vs combined (₹)' } } }
+    });
+  }
 
   function renderWF(r, o, mode, p) {
     const main = document.getElementById('main');
