@@ -1,0 +1,7 @@
+kiteconnect>=5.0
+fastapi>=0.110
+uvicorn>=0.29
+apscheduler>=3.10,<4
+pyyaml
+python-dotenv
+requests
