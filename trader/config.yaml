@@ -1,0 +1,48 @@
+# D.R. Quant auto-trader config. Restart the service after editing.
+mode: paper                 # paper | live   (switch to live only after paper-testing)
+public_url: http://168.144.122.216:8090   # used in the WhatsApp login link
+port: 8090
+holidays: []                # e.g. ["2026-12-25"] - no login reminder / trading on these days
+
+execution:
+  product: NRML             # carry overnight
+  buffer_pct: 3             # limit price buffer beyond trigger (% of price)
+  min_buffer_pts: 0.5
+  chase_seconds: 8          # triggered-but-unfilled order gets re-priced after this
+  entry_delay_sec: 10       # run entry this many seconds after window_end
+  monitor_interval_sec: 2
+
+risk:
+  max_loss_rupees: 25000    # open MTM + today's realised; breach => square off all + halt for the day
+  max_lots_per_order: 10
+
+schedule:
+  login_reminders: ["09:00", "09:20", "09:40", "09:55"]
+  expiry_squareoff: "15:00" # positions expiring today are closed at this time
+  cancel_pending: "15:20"   # untriggered entries cancelled
+  eod_summary: "15:35"
+
+alerts:
+  to: ["919815808995"]
+
+# Every entry is a selectable strategy (toggle on dashboard). Copy a block and change params to add variants.
+strategies:
+  - name: rb_1005
+    type: range_breakout
+    enabled: true
+    indices: [NIFTY, SENSEX]  # trades whichever has the nearest weekly expiry (Fri-Tue NIFTY, Wed-Thu SENSEX)
+    window_start: "09:20"
+    window_end: "10:05"       # strikes fixed + entry armed at this time
+    sides: [CE, PE]
+    lots: 1
+    max_vix: null             # e.g. 16 to skip fresh entries when India VIX is above 16
+
+  - name: rb_1003
+    type: range_breakout
+    enabled: false
+    indices: [NIFTY, SENSEX]
+    window_start: "09:20"
+    window_end: "10:03"
+    sides: [CE, PE]
+    lots: 1
+    max_vix: null
