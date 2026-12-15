@@ -39,7 +39,7 @@ fi
 grep -q "168-144-122-216.sslip.io" /etc/caddy/Caddyfile 2>/dev/null || cat >> /etc/caddy/Caddyfile <<CAD
 
 168-144-122-216.sslip.io {
-    reverse_proxy 127.0.0.1:8090
+    reverse_proxy 127.0.0.1:8095
 }
 CAD
 systemctl reload caddy || systemctl restart caddy
