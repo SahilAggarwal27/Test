@@ -71,6 +71,7 @@ if os.path.exists(E):
         if a in e and m in e:
             e = e.replace(a, a + "  if (job.kind === 'seller') return runSeller(job);\n", 1)
             i = e.rindex(m); e = e[:i] + ENGINE.lstrip("\n") + e[i:]
+            e = e.replace("'].includes(q.kind)", "', 'seller'].includes(q.kind)", 1)
             io.open(E, "w", encoding="utf-8").write(e); print("engine.js: seller jobs added")
         else: print("engine.js anchors not found - engine unchanged")
 
