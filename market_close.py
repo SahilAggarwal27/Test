@@ -90,7 +90,8 @@ def send(cfg, text):
         rq = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": UA, "x-maytapi-key": cfg["token"]})
         try:
             with urllib.request.urlopen(rq, timeout=30) as r: res = json.loads(r.read().decode() or "{}")
-            print("sent ->", to[-4:].rjust(len(to), "*"), "ok" if res.get("success", True) else res); ok += 1
+            if res.get("success", True): print("sent ->", "*" * (len(to) - 4) + to[-4:], "ok"); ok += 1
+            else: print("FAILED ->", to[-4:], res.get("message", res))
         except urllib.error.HTTPError as e: print("FAILED ->", to[-4:], e.code, e.read()[:200])
         except Exception as e: print("FAILED ->", to[-4:], e)
         time.sleep(1)
