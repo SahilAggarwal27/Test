@@ -27,6 +27,8 @@ def create_app(engine):
     # login: Zerodha redirect URL must be <public_url>/callback
     @app.get("/login")
     def login():
+        if e.cfg.get("token_file"):
+            return HTMLResponse("<h2>Login is handled by the data collector - nothing to do here.</h2>")
         return RedirectResponse(e.kite_login_url())
 
     @app.get("/callback", response_class=HTMLResponse)
@@ -48,7 +50,7 @@ def create_app(engine):
             except Exception:
                 pass
         return {
-            "mode": e.cfg["mode"], "logged_in": e.ready(), "halted": e.halted(), "today": str(today()),
+            "mode": e.cfg["mode"], "logged_in": e.ready(), "shared": bool(e.cfg.get("token_file")), "halted": e.halted(), "today": str(today()),
             "realised": round(r), "unrealised": round(u),
             "strategies": [{"name": s.name, "enabled": e.enabled(s.name), "entry": s.entry_time,
                             "cfg": {k: v for k, v in s.cfg.items() if k not in ("name",)}} for s in e.strategies],
@@ -99,7 +101,7 @@ const post=u=>f(u,{method:'POST'}).then(load);
 function cls(v){return v>=0?'g':'r'}
 async function load(){const s=await f('/api/state');
 document.getElementById("topbar").innerHTML=`<div class=card>Mode<div class="b ${s.mode=='live'?'r':'y'}">${s.mode.toUpperCase()}</div></div>
-<div class=card>Kite<div class="b ${s.logged_in?'g':'r'}">${s.logged_in?'Logged in':'<a href=/login>Login</a>'}</div></div>
+<div class=card>Kite<div class="b ${s.logged_in?'g':'r'}">${s.logged_in?'Logged in':(s.shared?'Waiting for collector':'<a href=/login>Login</a>')}</div></div>
 <div class=card>Realised<div class="b ${cls(s.realised)}">₹${s.realised.toLocaleString('en-IN')}</div></div>
 <div class=card>Open MTM<div class="b ${cls(s.unrealised)}">₹${s.unrealised.toLocaleString('en-IN')}</div></div>
 <div class=card>${s.halted?'<div class="b r">HALTED</div><button onclick="post(\\'/api/resume\\')">Resume</button>':
