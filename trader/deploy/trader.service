@@ -1,0 +1,13 @@
+[Unit]
+Description=D.R. Quant auto-trader
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/trader
+ExecStart=/opt/trader/venv/bin/python main.py
+Restart=always
+RestartSec=5
+Environment=TZ=Asia/Kolkata
+
+[Install]
+WantedBy=multi-user.target
