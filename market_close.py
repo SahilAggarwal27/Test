@@ -36,7 +36,9 @@ def nse_all():
     day = datetime.datetime.strptime(ts.split(" ")[0], "%d-%b-%Y").date() if ts else None
     rows = d.get("data", [])
     nifty = next((r for r in rows if r.get("index") == "NIFTY 50"), None)
-    sect = [r for r in rows if (r.get("key") or "").upper().startswith("SECTORAL")]
+    MAIN = {"NIFTY BANK", "NIFTY IT", "NIFTY AUTO", "NIFTY PHARMA", "NIFTY FMCG", "NIFTY METAL", "NIFTY REALTY", "NIFTY ENERGY", "NIFTY MEDIA",
+            "NIFTY PSU BANK", "NIFTY PRIVATE BANK", "NIFTY FINANCIAL SERVICES", "NIFTY OIL & GAS", "NIFTY CONSUMER DURABLES"}   # main sectors only
+    sect = [r for r in rows if (r.get("index") or "").upper() in MAIN]
     q = lambda r: {"name": r["index"].title().replace(" It", " IT").replace("Fmcg", "FMCG").replace("Psu", "PSU"),
                    "last": float(r["last"]), "chg": float(r.get("variation") or 0), "pct": float(r.get("percentChange") or 0)}
     return day, (q(nifty) if nifty else None), [q(r) for r in sect]
