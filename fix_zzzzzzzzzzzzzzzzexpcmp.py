@@ -61,6 +61,10 @@ rep("    let tgt = exps.length ? pickExpiry(exps, date, params.expiryType || 'ne
     "      const allE = new Set(); for (const s0 in GROUPED[date][inst]) for (const r0 of GROUPED[date][inst][s0]) if (r0.exp) allE.add(r0.exp);\n"
     "      tgt = allE.size ? pickExpiry([...allE].sort(), date, params.expiryType) : null;\n"
     "      if (!tgt) continue;\n"
+    "      if (params.expiryType === 'monthly' && typeof ceExpDow === 'function') {   // must really be the month's last expiry, not just the only one in the data\n"
+    "        const wd = ceExpDow(inst, tgt), t0 = new Date(tgt + 'T00:00:00Z'), last = new Date(Date.UTC(t0.getUTCFullYear(), t0.getUTCMonth() + 1, 0));\n"
+    "        if (wd != null) { while (last.getUTCDay() !== wd) last.setUTCDate(last.getUTCDate() - 1); if (Math.abs(last - t0) / 86400000 > 2) continue; }\n"
+    "      }\n"
     "    }\n")
 
 # 3) live rule for further expiries: on the index's weekly expiry day the position does NOT carry (flat at 3 PM)
