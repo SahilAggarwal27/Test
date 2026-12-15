@@ -2,7 +2,10 @@
 # Daily market-close WhatsApp (via Maytapi): NIFTY + SENSEX close with up/down, top 4 and bottom 4 sector indices.
 #   python3 market_close.py --setup     one-time: asks for Maytapi product id, phone id, API token (hidden) and numbers
 #   python3 market_close.py --dry-run   print today's message, send nothing
-#   python3 market_close.py             build and send (cron: 15:40 IST, Mon-Fri; skips market holidays)
+#   python3 market_close.py             build and send the close message (cron 15:31 IST, Mon-Fri; skips market holidays)
+#   python3 market_close.py --open      same message titled "Market Open" (cron 09:16 IST)
+#   python3 market_close.py --groups D R    list your WhatsApp groups whose name contains "D R" (ids to add)
+#   python3 market_close.py --add-to ID     add a number / group id to the recipients
 # Data: NSE allIndices (official closes, all sectoral indices); SENSEX from Yahoo (^BSESN). Yahoo fallback for NSE.
 # Settings live only on the server in /root/kite/.maytapi.json (chmod 600) - never in GitHub.
 import json, os, sys, time, getpass, datetime, urllib.request, urllib.error, http.cookiejar
@@ -73,11 +76,20 @@ def fmt_line(name, q):
     up = q["chg"] >= 0
     return f"{'🟢' if up else '🔴'} *{name}*: {q['last']:,.2f}  {'▲' if up else '▼'} {abs(q['chg']):,.2f} ({'+' if up else '−'}{abs(q['pct']):.2f}%)"
 
-def message(today, nifty, sensex, sect):
+def maytapi_groups(cfg, needle):
+    url = f"https://api.maytapi.com/api/{cfg['product_id']}/{cfg['phone_id']}/getGroups"
+    rq = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": UA, "x-maytapi-key": cfg["token"]})
+    with urllib.request.urlopen(rq, timeout=30) as r: d = json.loads(r.read().decode())
+    n = needle.lower().replace(".", "").replace(" ", "")
+    for g in d.get("data", []):
+        nm = (g.get("name") or "")
+        if n in nm.lower().replace(".", "").replace(" ", ""): print(g.get("id"), "|", nm)
+
+def message(today, nifty, sensex, sect, title="Market Close"):
     s = sorted(sect, key=lambda r: r["pct"], reverse=True)
     top, bot = s[:4], s[-4:][::-1]
     p = lambda r: f"{'+' if r['pct'] >= 0 else '−'}{abs(r['pct']):.2f}%"
-    L = [f"📊 *Market Close — {today.strftime('%a, %d %b %Y')}*", "", fmt_line("NIFTY 50", nifty), fmt_line("SENSEX", sensex), "",
+    L = [f"{'🔔' if title == 'Market Open' else '📊'} *{title} — {today.strftime('%a, %d %b %Y')}*", "", fmt_line("NIFTY 50", nifty), fmt_line("SENSEX", sensex), "",
          "🏆 *Top 4 sectors*"] + [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(top)] + ["", "🔻 *Bottom 4 sectors*"] + \
         [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(bot)] + ["", "_D.R. Brokers_"]
     return "\n".join(L)
@@ -99,11 +111,18 @@ def send(cfg, text):
 
 if __name__ == "__main__":
     if "--setup" in sys.argv: setup(); sys.exit(0)
+    if "--groups" in sys.argv: maytapi_groups(json.load(open(CFG)), " ".join(sys.argv[sys.argv.index("--groups") + 1:])); sys.exit(0)
+    if "--add-to" in sys.argv:
+        c = json.load(open(CFG)); new = sys.argv[sys.argv.index("--add-to") + 1].strip()
+        tos = [x.strip() for x in c.get("to", "").split(",") if x.strip()]
+        if new not in tos: tos.append(new)
+        c["to"] = ",".join(tos); json.dump(c, open(CFG, "w")); os.chmod(CFG, 0o600); print("recipients:", len(tos)); sys.exit(0)
     dry = "--dry-run" in sys.argv
+    title = "Market Open" if "--open" in sys.argv else "Market Close"
     today, day, src, nifty, sensex, sect = collect()
     if day and day != today and not dry:
         print(today, "- market closed today (last data %s), nothing sent" % day); sys.exit(0)
-    text = message(today, nifty, sensex, sect)
+    text = message(today, nifty, sensex, sect, title)
     print(text); print("\n(data: %s, %d sector indices)" % (src, len(sect)))
     if dry: sys.exit(0)
     if not os.path.exists(CFG): sys.exit("No Maytapi settings yet - run:  python3 market_close.py --setup")
