@@ -9,7 +9,8 @@ if not os.path.exists(JS): print("results.js not found - skipped"); sys.exit(0)
 h = io.open(P, encoding="utf-8").read()
 js = io.open(JS, encoding="utf-8").read()
 A, B = "<script>/*RESULTSUI*/", "/*RESULTSUI-END*/</script>"
-block = A + "\n" + js + "\n" + B + "\n"
+# browser only: the server engine also evaluates this page (no MutationObserver there)
+block = A + "\nif (typeof MutationObserver !== 'undefined') {\n" + js + "\n}\n" + B + "\n"
 if A in h and B in h:
     i = h.index(A); j = h.index(B) + len(B)
     if h[j:j+1] == "\n": j += 1
