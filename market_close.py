@@ -3,12 +3,12 @@
 #   python3 market_close.py --setup     one-time: asks for Maytapi product id, phone id, API token (hidden) and numbers
 #   python3 market_close.py --dry-run   print today's message, send nothing
 #   python3 market_close.py             build, CHECK and send the close message (cron 15:36 IST, Mon-Fri; skips market holidays)
-#                                       checks: today's data, quotes after the close, no 0.00 change, NIFTY NSE vs Yahoo within 0.3%,
-#                                       sane moves; retries ~12 min; if still wrong -> NOT sent to the group, warning to cfg "admin"
+#                                       checks: every Kite number matches NSE (0.05%) / Yahoo for SENSEX (0.15%), today's data,
+#                                       no 0.00 change, sane moves; retries ~12 min; if still wrong -> NOT sent to the group, warning to cfg "admin"
 #   python3 market_close.py --open      same message titled "Market Open" (cron 09:16 IST)
 #   python3 market_close.py --groups D R    list your WhatsApp groups whose name contains "D R" (ids to add)
 #   python3 market_close.py --add-to ID     add a number / group id to the recipients
-# Data: NSE allIndices (official closes, all sectoral indices); SENSEX from Yahoo (^BSESN). Yahoo fallback for NSE.
+# Data: Zerodha Kite quotes (all 16 indices). Every number is cross-checked: NSE allIndices (NIFTY, BANK NIFTY, sectors), Yahoo (SENSEX).
 # Settings live only on the server in /root/kite/.maytapi.json (chmod 600) - never in GitHub.
 import json, os, sys, time, getpass, datetime, urllib.request, urllib.error, http.cookiejar
 CFG = "/root/kite/.maytapi.json"
@@ -56,44 +56,72 @@ def yahoo(sym):
     at = datetime.datetime.fromtimestamp(int(m["regularMarketTime"]), IST)
     return at.date(), {"last": last, "chg": last - prev, "pct": (last - prev) / prev * 100, "at": at}
 
-YSECT = {"Nifty Bank": "^NSEBANK", "Nifty IT": "^CNXIT", "Nifty Auto": "^CNXAUTO", "Nifty Pharma": "^CNXPHARMA", "Nifty FMCG": "^CNXFMCG",
-         "Nifty Metal": "^CNXMETAL", "Nifty Realty": "^CNXREALTY", "Nifty Energy": "^CNXENERGY", "Nifty Media": "^CNXMEDIA",
-         "Nifty PSU Bank": "^CNXPSUBANK", "Nifty Financial Services": "NIFTY_FIN_SERVICE.NS", "Nifty Infrastructure": "^CNXINFRA"}
+KITE = {"NIFTY 50": "NSE:NIFTY 50", "SENSEX": "BSE:SENSEX", "Nifty Bank": "NSE:NIFTY BANK", "Nifty IT": "NSE:NIFTY IT",
+        "Nifty Auto": "NSE:NIFTY AUTO", "Nifty Pharma": "NSE:NIFTY PHARMA", "Nifty FMCG": "NSE:NIFTY FMCG", "Nifty Metal": "NSE:NIFTY METAL",
+        "Nifty Realty": "NSE:NIFTY REALTY", "Nifty Energy": "NSE:NIFTY ENERGY", "Nifty Media": "NSE:NIFTY MEDIA", "Nifty PSU Bank": "NSE:NIFTY PSU BANK",
+        "Nifty Private Bank": "NSE:NIFTY PVT BANK", "Nifty Financial Services": "NSE:NIFTY FIN SERVICE", "Nifty Oil & Gas": "NSE:NIFTY OIL AND GAS",
+        "Nifty Consumer Durables": "NSE:NIFTY CONSR DURBL"}
+
+def kite_all():
+    """Primary source: Zerodha Kite quotes (same login/token as kite_eod_collect.py)."""
+    sys.path.insert(0, "/root/kite")
+    from pathlib import Path
+    from kite_http_auto import load_credentials, http_login, API_KEY, TOKEN_FILE
+    from kiteconnect import KiteConnect
+    tf = Path(TOKEN_FILE)
+    tok = tf.read_text().strip() if tf.exists() and (time.time() - tf.stat().st_mtime) / 3600 < 6 else None
+    k = KiteConnect(api_key=API_KEY)
+    for attempt in (0, 1):
+        if not tok: tok = http_login(load_credentials())
+        k.set_access_token(tok)
+        try: q = k.quote(list(KITE.values())); break
+        except Exception:
+            if attempt: raise
+            tok = None                                       # stale token -> log in again once
+    out = {}
+    for nm, sym in KITE.items():
+        r = q.get(sym)
+        if not r: continue
+        last, prev = float(r["last_price"]), float(r["ohlc"]["close"])
+        out[nm] = {"name": nm, "last": last, "chg": last - prev, "pct": (last - prev) / prev * 100 if prev else 0}
+    return out
 
 def collect():
-    today = datetime.datetime.now(IST).date(); src = "NSE"
+    """Returns today, kite quotes {name: q}, NSE quotes {name: q} (cross-check), NSE data day, Yahoo SENSEX (cross-check)."""
+    today = datetime.datetime.now(IST).date()
+    kq, nq, nday, ysx = {}, {}, None, None
+    try: kq = kite_all()
+    except Exception as e: print("Kite failed:", e)
     try:
-        day, nifty, sect = nse_all()
-        if not nifty or len(sect) < 8: raise RuntimeError("NSE data incomplete")
-    except Exception as e:
-        print("NSE failed (%s) - using Yahoo" % e); src = "Yahoo"
-        day, n = yahoo("^NSEI"); nifty = {"name": "Nifty 50", **n}; sect = []
-        for nm, s in YSECT.items():
-            try: d2, v = yahoo(s); sect.append({"name": nm, **v})
-            except Exception: pass
-    sday, sx = yahoo("^BSESN")
-    return today, day, src, nifty, {"name": "Sensex", **sx}, sect
+        nday, nifty, sect = nse_all()
+        for r in ([nifty] if nifty else []) + sect: nq[r["name"]] = r
+    except Exception as e: print("NSE failed:", e)
+    try: ysx = yahoo("^BSESN")[1]
+    except Exception as e: print("Yahoo failed:", e)
+    return today, kq, nq, nday, ysx
 
-def verify(today, day, nifty, sensex, sect, closing):
-    """Sanity checks before anything is sent. Returns a list of problems (empty = OK)."""
+def verify(today, kq, nq, nday, ysx, closing=True):
+    """Every number in the message comes from Kite and must match a second source. Returns a list of problems (empty = OK)."""
     bad = []
-    now = datetime.datetime.now(IST)
-    if day != today: bad.append("NSE data is not from today (%s)" % day)
-    if sensex["at"].date() != today: bad.append("SENSEX quote is not from today")
-    if closing and (sensex["at"].hour, sensex["at"].minute) < (15, 29): bad.append("SENSEX quote is from %s, before the close" % sensex["at"].strftime("%H:%M"))
-    if not closing and (now - sensex["at"]).total_seconds() > 600: bad.append("SENSEX quote is stale (%s)" % sensex["at"].strftime("%H:%M"))
-    for nm, q in (("NIFTY", nifty), ("SENSEX", sensex)):
-        if abs(q["pct"]) > 8: bad.append("%s move %.2f%% looks wrong" % (nm, q["pct"]))
-        if abs(q["chg"]) < 0.005: bad.append("%s change is exactly 0.00 - quote not updated" % nm)
-    try:                                                    # cross-check NIFTY: NSE vs Yahoo
-        _, yn = yahoo("^NSEI")
-        if abs(yn["last"] - nifty["last"]) / nifty["last"] > 0.003: bad.append("NIFTY differs between NSE (%.2f) and Yahoo (%.2f)" % (nifty["last"], yn["last"]))
-    except Exception as e: bad.append("could not cross-check NIFTY (%s)" % e)
-    if (nifty["pct"] > 0.4 and sensex["pct"] < -0.4) or (nifty["pct"] < -0.4 and sensex["pct"] > 0.4): bad.append("NIFTY and SENSEX moved in opposite directions")
-    if len(sect) < 8: bad.append("only %d sector indices" % len(sect))
-    bank = next((r for r in sect if r["name"].lower() == "nifty bank"), None)
-    if not bank: bad.append("BANK NIFTY missing")
-    elif abs(bank["pct"]) > 8 or abs(bank["chg"]) < 0.005: bad.append("BANK NIFTY change looks wrong (%.2f)" % bank["chg"])
+    need = list(KITE)
+    miss = [n for n in need if n not in kq]
+    if miss: bad.append("Kite missing: " + ", ".join(miss))
+    if nday != today: bad.append("NSE cross-check data is not from today (%s)" % nday)
+    for n in need:
+        if n not in kq: continue
+        q = kq[n]
+        if abs(q["pct"]) > 8: bad.append("%s move %.2f%% looks wrong" % (n, q["pct"]))
+        if abs(q["chg"]) < 0.005: bad.append("%s change is 0.00 - not updated" % n)
+        if n == "SENSEX":
+            o = ysx
+            if not o: bad.append("SENSEX: no second source"); continue
+            tol = 0.0015 if closing else 0.003               # Yahoo's BSE feed can lag a few points
+        else:
+            o = nq.get("Nifty 50" if n == "NIFTY 50" else n)
+            if not o: bad.append("%s: not in NSE feed" % n); continue
+            tol = 0.0005 if closing else 0.002               # live market at 9:16: feeds are seconds apart
+        if abs(o["last"] - q["last"]) / q["last"] > tol or abs(o["pct"] - q["pct"]) > 0.15:
+            bad.append("%s: Kite %.2f (%+.2f%%) vs %s %.2f (%+.2f%%)" % (n, q["last"], q["pct"], "Yahoo" if n == "SENSEX" else "NSE", o["last"], o["pct"]))
     return bad
 
 def fmt_line(name, q):
@@ -109,14 +137,14 @@ def maytapi_groups(cfg, needle):
         nm = (g.get("name") or "")
         if n in nm.lower().replace(".", "").replace(" ", ""): print(g.get("id"), "|", nm)
 
-def message(today, nifty, sensex, sect, title="Market Close"):
-    bank = next((r for r in sect if r["name"].lower() == "nifty bank"), None)
+def message(today, kq, title="Market Close"):
+    sect = [kq[n] for n in KITE if n not in ("NIFTY 50", "SENSEX", "Nifty Bank") and n in kq] + ([kq["Nifty Bank"]] if "Nifty Bank" in kq else [])
     s = sorted(sect, key=lambda r: r["pct"], reverse=True)
     top, bot = s[:4], s[-4:][::-1]
     p = lambda r: f"{'+' if r['pct'] >= 0 else '−'}{abs(r['pct']):.2f}%"
-    L = [f"{'🔔' if title == 'Market Open' else '📊'} *{title} — {today.strftime('%a, %d %b %Y')}*", "", fmt_line("NIFTY 50", nifty), fmt_line("SENSEX", sensex)] + \
-        ([fmt_line("BANK NIFTY", bank)] if bank else []) + ["",
-         "🏆 *Top 4 sectors*"] + [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(top)] + ["", "🔻 *Bottom 4 sectors*"] + \
+    L = [f"{'🔔' if title == 'Market Open' else '📊'} *{title} — {today.strftime('%a, %d %b %Y')}*", ""] + \
+        [fmt_line(lbl, kq[n]) for lbl, n in (("NIFTY 50", "NIFTY 50"), ("SENSEX", "SENSEX"), ("BANK NIFTY", "Nifty Bank")) if n in kq] + \
+        ["", "🏆 *Top 4 sectors*"] + [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(top)] + ["", "🔻 *Bottom 4 sectors*"] + \
         [f"{i+1}. {r['name']}  {p(r)}" for i, r in enumerate(bot)] + ["", "_D.R. Brokers_"]
     return "\n".join(L)
 
@@ -146,17 +174,17 @@ if __name__ == "__main__":
     dry = "--dry-run" in sys.argv
     title = "Market Open" if "--open" in sys.argv else "Market Close"
     closing = title == "Market Close"
-    tries = 1 if dry else 8                                 # retry every 90 s (~12 min) until the numbers check out
+    tries = 1 if dry else 8                                 # retry every 90 s (~12 min) until every number matches
     for attempt in range(tries):
-        today, day, src, nifty, sensex, sect = collect()
-        if day and day != today and attempt == 0 and not dry:
-            print(today, "- market closed today (last data %s), nothing sent" % day); sys.exit(0)
-        bad = verify(today, day, nifty, sensex, sect, closing)
+        today, kq, nq, nday, ysx = collect()
+        if nday and nday != today and attempt == 0 and not dry:
+            print(today, "- market closed today (last data %s), nothing sent" % nday); sys.exit(0)
+        bad = verify(today, kq, nq, nday, ysx, closing)
         if not bad: break
         print(datetime.datetime.now(IST).strftime("%H:%M:%S"), "check failed:", "; ".join(bad))
         if attempt < tries - 1: time.sleep(90)
-    text = message(today, nifty, sensex, sect, title)
-    print(text); print("\n(data: %s, %d sector indices) checks: %s" % (src, len(sect), "OK" if not bad else "FAILED - " + "; ".join(bad)))
+    text = message(today, kq, title)
+    print(text); print("\n(source: Zerodha Kite, %d indices; cross-checked vs NSE + Yahoo) checks: %s" % (len(kq), "OK - all %d numbers match" % len(kq) if not bad else "FAILED - " + "; ".join(bad)))
     if dry: sys.exit(0)
     if not os.path.exists(CFG): sys.exit("No Maytapi settings yet - run:  python3 market_close.py --setup")
     cfg = json.load(open(CFG))
