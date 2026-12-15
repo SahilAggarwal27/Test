@@ -32,6 +32,24 @@ def patch_engine():
       "  if (kind === 'compare_exp') { const ex = {}; for (const k in exs) ex[k] = { trades: exs[k].trades, dailyPnl: exs[k].daily, costs: exs[k].costs, carrySkips: exs[k].carrySkips }; return { ex }; }\n"
       "  if (kind === 'compare_ce') { const ce3"),
      ("'compare_ce', 'compare_vix'].includes(q.kind)", "'compare_ce', 'compare_vix', 'compare_exp'].includes(q.kind)"),
+     # far_expiry/YYYY-MM.csv (kite_far_collect.py, from 15-Dec-2026): labelled W1/W2/W3/Monthly minutes, read only for compare_exp
+     ("  if (ov(live)) ctx.__H.ingest(parseCsv(fs.readFileSync(live, 'utf8')));\n}",
+      "  if (ov(live)) ctx.__H.ingest(parseCsv(fs.readFileSync(live, 'utf8')));\n"
+      "  const fd = path.join(BASE, 'far_expiry');\n"
+      "  if (ctx.__ranks && fs.existsSync(fd)) for (const fn of fs.readdirSync(fd).sort()) {\n"
+      "    const m = fn.match(/^(\\d{4}-\\d{2})\\.csv$/); if (!m || m[1] < from.slice(0, 7) || m[1] > to.slice(0, 7)) continue;\n"
+      "    const rows = parseCsv(fs.readFileSync(path.join(fd, fn), 'utf8')).filter(r => { const d = String(r.datetime || '').slice(0, 10); return d >= from && d <= to; });\n"
+      "    ctx.__H.ingestFar(rows); ctx.__H.dropUnlabeled(rows);\n"
+      "  }\n}"),
+     ("  setOhlc(v){ OHLC_MODE = v; },",
+      "  setOhlc(v){ OHLC_MODE = v; },\n"
+      "  ingestFar(rows){ for (const r of rows) {   // labelled contracts, bypassing the OHLC de-dup (which ignores expiry)\n"
+      "    if (!r || !r.datetime || !r.instrument || !r.expiry) continue; const sp = String(r.datetime).split(' '), date = sp[0], time = String(sp[1] || '').slice(0, 5); if (!time) continue;\n"
+      "    if (RANGE_FROM && (date < RANGE_FROM || date > RANGE_TO)) continue; const exp = String(r.expiry).slice(0, 10), key = r.instrument + '|' + date + ' ' + time + '|' + r.strike + '|' + exp;\n"
+      "    if (SEEN.has(key)) continue; SEEN.add(key); const gd = GROUPED[date] = GROUPED[date] || {}, gi = gd[r.instrument] = gd[r.instrument] || {};\n"
+      "    (gi[r.strike] = gi[r.strike] || []).push({ time, ce: r.ce_ltp, pe: r.pe_ltp, ce_h: r.ce_h, ce_l: r.ce_l, pe_h: r.pe_h, pe_l: r.pe_l, spot: r.spot, exp }); } },\n"
+      "  dropUnlabeled(rows){ const ds = new Set(rows.map(r => String(r.datetime || '').slice(0, 10)));   // where labelled contracts exist, drop the unlabelled live copy\n"
+      "    for (const d of ds) { const g = GROUPED[d]; if (!g) continue; for (const i in g) for (const k in g[i]) { const a = g[i][k]; if (a.some(x => x.exp)) g[i][k] = a.filter(x => x.exp); } } },"),
     ]
     for a, b in R:
         if e.count(a) != 1: print("ABORT engine.js: anchor count %d: %s" % (e.count(a), a[:70])); sys.exit(1)
