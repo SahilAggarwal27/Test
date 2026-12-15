@@ -3,6 +3,7 @@ import datetime as dt
 import logging
 import threading
 import time
+from pathlib import Path
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from kiteconnect import KiteConnect
@@ -76,6 +77,7 @@ class Engine:
         self.strategies = strat_mod.build(cfg["strategies"])
         self._opt_cache = {}
         self._open_since = {}
+        self._tok = None
         self.sched = BackgroundScheduler(timezone=IST)
         for s in cfg["strategies"]:
             if self.db.get(f"enabled:{s['name']}") is None:
@@ -116,6 +118,8 @@ class Engine:
         return KiteConnect(api_key=env("KITE_API_KEY")).login_url()
 
     def complete_login(self, request_token):
+        if self.cfg.get("token_file"):
+            raise RuntimeError("login is done by the data collector (token_file set) - not logging in here")
         k = KiteConnect(api_key=env("KITE_API_KEY"))
         sess = k.generate_session(request_token, api_secret=env("KITE_API_SECRET"))
         self.db.set("access_token", sess["access_token"])
@@ -123,15 +127,40 @@ class Engine:
         self.connect()
         self.event("INFO", f"Logged in to Kite ({sess.get('user_id')}). Mode: {self.cfg['mode'].upper()}", alert=True)
 
+    def _use_token(self, tok):
+        kb = KiteBroker(env("KITE_API_KEY"), tok)
+        kb.profile()
+        self.broker = kb if self.cfg["mode"] == "live" else PaperBroker(kb, self.db)
+        self._tok = tok
+
     def connect(self):
+        tf = self.cfg.get("token_file")
+        if tf:  # shared login: reuse the data collector's daily token, never create our own session
+            try:
+                f = Path(tf)
+                if dt.datetime.fromtimestamp(f.stat().st_mtime, IST).date() != today():
+                    raise ValueError("not refreshed today")
+                tok = f.read_text().strip()
+            except Exception:
+                self.broker, self._tok = None, None
+                return False
+            if tok == self._tok:
+                return self.broker is not None  # same token as last check: no new Kite call
+            try:
+                self._use_token(tok)
+                self.db.set("token_date", str(today()))
+                self.event("INFO", f"Using data collector's Kite login. Mode: {self.cfg['mode'].upper()}", alert=True)
+                return True
+            except Exception as e:
+                self.broker, self._tok = None, tok  # remember bad token so we don't retry/spam until it changes
+                self.event("ERROR", f"Collector token rejected by Kite: {e}", alert=True)
+                return False
         tok = self.db.get("access_token")
         if not tok or self.db.get("token_date") != str(today()):
             self.broker = None
             return False
         try:
-            kb = KiteBroker(env("KITE_API_KEY"), tok)
-            kb.profile()
-            self.broker = kb if self.cfg["mode"] == "live" else PaperBroker(kb, self.db)
+            self._use_token(tok)
             return True
         except Exception as e:
             self.broker = None
@@ -139,6 +168,8 @@ class Engine:
             return False
 
     def ready(self):
+        if self.cfg.get("token_file"):
+            return self.connect()
         if self.broker and self.db.get("token_date") == str(today()):
             return True
         return self.connect()
@@ -146,7 +177,10 @@ class Engine:
     def login_reminder(self):
         if self.is_holiday() or self.ready():
             return
-        self.alerts.send(f"Kite login needed for auto-trading today. Tap: {self.cfg['public_url']}/login")
+        if self.cfg.get("token_file"):
+            self.alerts.send("Trader: data collector's Kite login not found for today - auto-trading paused until it is.")
+        else:
+            self.alerts.send(f"Kite login needed for auto-trading today. Tap: {self.cfg['public_url']}/login")
 
     # ---------- entries ----------
     def run_entry(self, strategy):
