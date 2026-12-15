@@ -1,7 +1,7 @@
 # D.R. Quant auto-trader config. Restart the service after editing.
 mode: paper                 # paper | live   (switch to live only after paper-testing)
 public_url: https://168-144-122-216.sslip.io   # HTTPS via Caddy; Kite redirect = <public_url>/callback
-port: 8090
+port: 8095
 holidays: []                # e.g. ["2026-12-25"] - no login reminder / trading on these days
 
 execution:
