@@ -6,6 +6,10 @@
 #                                       checks: every Kite number matches NSE (0.05%) / Yahoo for SENSEX (0.15%), today's data,
 #                                       no 0.00 change, sane moves; retries ~12 min; if still wrong -> NOT sent to the group, warning to cfg "admin"
 #   python3 market_close.py --open      same message titled "Market Open" (cron 09:16 IST)
+#                                       open checks are looser (feeds are seconds apart in the first minutes; Yahoo's BSE
+#                                       feed lags at the open, so SENSEX is checked against Kite NIFTY's move instead).
+#                                       Open: if only small cross-check gaps remain after retries, Kite's numbers are sent
+#                                       and admin gets a note; gross errors (missing/zero/stale/huge moves) still block.
 #   python3 market_close.py --groups D R    list your WhatsApp groups whose name contains "D R" (ids to add)
 #   python3 market_close.py --add-to ID     add a number / group id to the recipients
 # Data: Zerodha Kite quotes (all 16 indices). Every number is cross-checked: NSE allIndices (NIFTY, BANK NIFTY, sectors), Yahoo (SENSEX).
@@ -101,28 +105,42 @@ def collect():
     return today, kq, nq, nday, ysx
 
 def verify(today, kq, nq, nday, ysx, closing=True):
-    """Every number in the message comes from Kite and must match a second source. Returns a list of problems (empty = OK)."""
-    bad = []
+    """Every number in the message comes from Kite and must match a second source.
+    Returns (hard, soft): hard = never send; soft = small cross-check gaps (blocking at close, tolerated at open)."""
+    hard, soft = [], []
     need = list(KITE)
     miss = [n for n in need if n not in kq]
-    if miss: bad.append("Kite missing: " + ", ".join(miss))
-    if nday != today: bad.append("NSE cross-check data is not from today (%s)" % nday)
+    if miss: hard.append("Kite missing: " + ", ".join(miss))
+    if nday != today: hard.append("NSE cross-check data is not from today (%s)" % nday)
+    now = datetime.datetime.now(IST)
     for n in need:
         if n not in kq: continue
         q = kq[n]
-        if abs(q["pct"]) > 8: bad.append("%s move %.2f%% looks wrong" % (n, q["pct"]))
-        if abs(q["chg"]) < 0.005: bad.append("%s change is 0.00 - not updated" % n)
+        if abs(q["pct"]) > 8: hard.append("%s move %.2f%% looks wrong" % (n, q["pct"]))
+        if abs(q["chg"]) < 0.005: hard.append("%s change is 0.00 - not updated" % n)
         if n == "SENSEX":
-            o = ysx
-            if not o: bad.append("SENSEX: no second source"); continue
-            tol = 0.0015 if closing else 0.003               # Yahoo's BSE feed can lag a few points
-        else:
-            o = nq.get("Nifty 50" if n == "NIFTY 50" else n)
-            if not o: bad.append("%s: not in NSE feed" % n); continue
-            tol = 0.0005 if closing else 0.002               # live market at 9:16: feeds are seconds apart
-        if abs(o["last"] - q["last"]) / q["last"] > tol or abs(o["pct"] - q["pct"]) > 0.15:
-            bad.append("%s: Kite %.2f (%+.2f%%) vs %s %.2f (%+.2f%%)" % (n, q["last"], q["pct"], "Yahoo" if n == "SENSEX" else "NSE", o["last"], o["pct"]))
-    return bad
+            ny = kq.get("NIFTY 50")
+            y_fresh = ysx and ysx.get("at") and ysx["at"].date() == today and (now - ysx["at"]).total_seconds() < 180
+            if ysx and (closing or y_fresh):
+                o, src = ysx, "Yahoo"
+                tol, ptol = (0.0015, 0.15) if closing else (0.004, 0.35)
+                if abs(o["last"] - q["last"]) / q["last"] <= tol and abs(o["pct"] - q["pct"]) <= ptol: continue
+                if closing or not ny:
+                    (hard if abs(o["pct"] - q["pct"]) > 0.6 else soft).append(
+                        "SENSEX: Kite %.2f (%+.2f%%) vs Yahoo %.2f (%+.2f%%)" % (q["last"], q["pct"], o["last"], o["pct"])); continue
+            if ny:                                           # open (or Yahoo stale): SENSEX and NIFTY move together
+                gap = abs(ny["pct"] - q["pct"])
+                if gap > 0.6: (hard if gap > 1.2 else soft).append(
+                    "SENSEX %+.2f%% vs NIFTY %+.2f%% (Kite) - too far apart" % (q["pct"], ny["pct"]))
+            else: hard.append("SENSEX: no second source")
+            continue
+        o = nq.get("Nifty 50" if n == "NIFTY 50" else n)
+        if not o: hard.append("%s: not in NSE feed" % n); continue
+        tol, ptol = (0.0005, 0.15) if closing else (0.004, 0.35)  # live market at the open: feeds are seconds apart
+        if abs(o["last"] - q["last"]) / q["last"] > tol or abs(o["pct"] - q["pct"]) > ptol:
+            msg = "%s: Kite %.2f (%+.2f%%) vs NSE %.2f (%+.2f%%)" % (n, q["last"], q["pct"], o["last"], o["pct"])
+            (hard if abs(o["pct"] - q["pct"]) > 0.6 else soft).append(msg)
+    return hard, soft
 
 def fmt_line(name, q):
     up = q["chg"] >= 0
@@ -179,12 +197,14 @@ if __name__ == "__main__":
         today, kq, nq, nday, ysx = collect()
         if nday and nday != today and attempt == 0 and not dry:
             print(today, "- market closed today (last data %s), nothing sent" % nday); sys.exit(0)
-        bad = verify(today, kq, nq, nday, ysx, closing)
-        if not bad: break
+        hard, soft = verify(today, kq, nq, nday, ysx, closing)
+        bad = hard + (soft if closing else [])               # at the open, small gaps alone don't block
+        if not hard and not soft: break
+        if not bad and attempt >= 2: break                   # open: still small gaps after ~3 min -> Kite is the exchange feed, send
         print(datetime.datetime.now(IST).strftime("%H:%M:%S"), "check failed:", "; ".join(bad))
         if attempt < tries - 1: time.sleep(90)
     text = message(today, kq, title)
-    print(text); print("\n(source: Zerodha Kite, %d indices; cross-checked vs NSE + Yahoo) checks: %s" % (len(kq), "OK - all %d numbers match" % len(kq) if not bad else "FAILED - " + "; ".join(bad)))
+    print(text); print("\n(source: Zerodha Kite, %d indices; cross-checked vs NSE + Yahoo) checks: %s" % (len(kq), ("OK - all %d numbers match" % len(kq) if not soft else "OK with small open-time gaps - " + "; ".join(soft)) if not bad else "FAILED - " + "; ".join(bad)))
     if dry: sys.exit(0)
     if not os.path.exists(CFG): sys.exit("No Maytapi settings yet - run:  python3 market_close.py --setup")
     cfg = json.load(open(CFG))
@@ -193,3 +213,5 @@ if __name__ == "__main__":
             send(dict(cfg, to=cfg["admin"]), "⚠️ " + title + " message NOT sent to the group - data check failed:\n- " + "\n- ".join(bad) + "\n\n(Draft)\n" + text)
         sys.exit("not sent - data check failed")
     print("delivered to", send(cfg, text), "recipient(s)")
+    if soft and cfg.get("admin"):
+        send(dict(cfg, to=cfg["admin"]), "ℹ️ " + title + " sent (Kite numbers). Small cross-check gaps at the open:\n- " + "\n- ".join(soft))

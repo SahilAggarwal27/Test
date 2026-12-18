@@ -28,6 +28,8 @@ cp backtester.html "$DIR/backtester.html"
 if [ -f engine.js ] && [ -d "$DIR/engine" ] && ! cmp -s engine.js "$DIR/engine/engine.js"; then
   cp engine.js "$DIR/engine/engine.js"; systemctl restart bt-engine 2>/dev/null; echo "$(date) engine.js updated"
 fi
+[ -f market_close.py ] && ! cmp -s market_close.py "$DIR/market_close.py" && python3 -m py_compile market_close.py && \
+  { cp market_close.py "$DIR/market_close.py"; echo "$(date) market_close.py updated"; }
 echo "$SHA" > "$DIR/.deployed_sha"
 echo "$(date) deployed ${SHA:0:7} ($(echo $FILES))"
 cp update.sh "$DIR/update.sh"; rm -rf "$TMP"; exit 0
