@@ -4,7 +4,9 @@
 #   python3 market_close.py --dry-run   print today's message, send nothing
 #   python3 market_close.py             build, CHECK and send the close message (cron 15:36 IST, Mon-Fri; skips market holidays)
 #                                       checks: every Kite number matches NSE (0.05%) / Moneycontrol or Yahoo for SENSEX (0.15%), today's data,
-#                                       no 0.00 change, sane moves; retries ~12 min; if still wrong -> NOT sent to the group, warning to cfg "admin"
+#                                       no 0.00 change, sane moves; retries ~12 min. After that a faulty SECOND source does not block:
+#                                       SENSEX may be confirmed by Kite NIFTY's move, NSE site down -> Yahoo NIFTY + BANK NIFTY, tiny gaps ->
+#                                       sent with Kite's numbers + a note to cfg "admin". Really wrong data -> NOT sent, warning to "admin"
 #   python3 market_close.py --open      same message titled "Market Open" (cron 09:16 IST)
 #                                       open checks are looser (feeds are seconds apart in the first minutes; Yahoo's BSE
 #                                       feed lags at the open, so SENSEX is checked against Kite NIFTY's move instead).
@@ -112,16 +114,28 @@ def collect():
     for nm, fn in (("Moneycontrol", moneycontrol_sensex), ("Yahoo", lambda: yahoo("^BSESN"))):
         try: sx.append(fn())
         except Exception as e: print(nm, "failed:", e)
-    return today, kq, nq, nday, sx
+    yn = {}
+    if nday is None:                                         # NSE site down/blocked -> Yahoo for the two main NSE indices
+        for n, sym in (("NIFTY 50", "^NSEI"), ("Nifty Bank", "^NSEBANK")):
+            try: yn[n] = yahoo(sym)
+            except Exception as e: print("Yahoo", n, "failed:", e)
+    return today, kq, nq, nday, sx, yn
 
-def verify(today, kq, nq, nday, sx, closing=True):
+def verify(today, kq, nq, nday, sx, yn=None, closing=True):
     """Every number in the message comes from Kite and must match a second source.
-    Returns (hard, soft): hard = never send; soft = small cross-check gaps (blocking at close, tolerated at open)."""
+    Returns (hard, soft): hard = never send; soft = second-source trouble (sent with a note once retries are over)."""
     hard, soft = [], []
     need = list(KITE)
     miss = [n for n in need if n not in kq]
     if miss: hard.append("Kite missing: " + ", ".join(miss))
-    if nday != today: hard.append("NSE cross-check data is not from today (%s)" % nday)
+    nse_down = nday is None
+    if nse_down:                                             # Yahoo must show TODAY's data (so holidays never send) and match Kite
+        yn = yn or {}
+        ok = [n for n in ("NIFTY 50", "Nifty Bank") if n in kq and n in yn and yn[n]["at"].date() == today
+              and abs(yn[n]["last"] - kq[n]["last"]) / kq[n]["last"] <= 0.004 and abs(yn[n]["pct"] - kq[n]["pct"]) <= 0.35]
+        if len(ok) == 2: soft.append("NSE site not reachable - NIFTY and BANK NIFTY matched Yahoo, sectors are Kite only")
+        else: hard.append("NSE site not reachable and Yahoo does not confirm NIFTY / BANK NIFTY")
+    elif nday != today: hard.append("NSE cross-check data is not from today (%s)" % nday)
     now = datetime.datetime.now(IST)
     for n in need:
         if n not in kq: continue
@@ -134,22 +148,23 @@ def verify(today, kq, nq, nday, sx, closing=True):
             if refs:
                 tol, ptol = (0.0015, 0.15) if closing else (0.004, 0.35)
                 if any(abs(o["last"] - q["last"]) / q["last"] <= tol and abs(o["pct"] - q["pct"]) <= ptol for o in refs): continue
-                if closing or not ny:                        # no second source agrees with Kite
-                    (hard if min(abs(o["pct"] - q["pct"]) for o in refs) > 0.6 else soft).append(
-                        "SENSEX: Kite %.2f (%+.2f%%) vs " % (q["last"], q["pct"]) +
-                        ", ".join("%s %.2f (%+.2f%%)" % (o["src"], o["last"], o["pct"]) for o in refs)); continue
-            if ny:                                           # open (or no fresh second source): SENSEX and NIFTY move together
+                diff = "SENSEX: Kite %.2f (%+.2f%%) vs " % (q["last"], q["pct"]) + \
+                       ", ".join("%s %.2f (%+.2f%%)" % (o["src"], o["last"], o["pct"]) for o in refs)
+            else: diff = "SENSEX: no fresh second source"
+            if ny:                                           # SENSEX and NIFTY move together: a wrong second source can't block alone
                 gap = abs(ny["pct"] - q["pct"])
-                if gap > 0.6: (hard if gap > 1.2 else soft).append(
-                    "SENSEX %+.2f%% vs NIFTY %+.2f%% (Kite) - too far apart" % (q["pct"], ny["pct"]))
+                if gap > 0.6: (hard if closing or gap > 1.2 else soft).append(
+                    "%s; NIFTY %+.2f%% (Kite) - too far apart" % (diff, ny["pct"]))
+                elif closing: soft.append(diff + "; in line with NIFTY %+.2f%%" % ny["pct"])
             else: hard.append("SENSEX: no second source")
             continue
+        if nse_down: continue
         o = nq.get("Nifty 50" if n == "NIFTY 50" else n)
         if not o: hard.append("%s: not in NSE feed" % n); continue
         tol, ptol = (0.0005, 0.15) if closing else (0.004, 0.35)  # live market at the open: feeds are seconds apart
         if abs(o["last"] - q["last"]) / q["last"] > tol or abs(o["pct"] - q["pct"]) > ptol:
             msg = "%s: Kite %.2f (%+.2f%%) vs NSE %.2f (%+.2f%%)" % (n, q["last"], q["pct"], o["last"], o["pct"])
-            (hard if abs(o["pct"] - q["pct"]) > 0.6 else soft).append(msg)
+            (hard if abs(o["pct"] - q["pct"]) > (0.25 if closing else 0.6) else soft).append(msg)
     return hard, soft
 
 def fmt_line(name, q):
@@ -204,17 +219,17 @@ if __name__ == "__main__":
     closing = title == "Market Close"
     tries = 1 if dry else 8                                 # retry every 90 s (~12 min) until every number matches
     for attempt in range(tries):
-        today, kq, nq, nday, sx = collect()
+        today, kq, nq, nday, sx, yn = collect()
         if nday and nday != today and attempt == 0 and not dry:
             print(today, "- market closed today (last data %s), nothing sent" % nday); sys.exit(0)
-        hard, soft = verify(today, kq, nq, nday, sx, closing)
-        bad = hard + (soft if closing else [])               # at the open, small gaps alone don't block
+        hard, soft = verify(today, kq, nq, nday, sx, yn, closing)
+        bad = hard                                           # second-source trouble alone never blocks once retries are over
         if not hard and not soft: break
-        if not bad and attempt >= 2: break                   # open: still small gaps after ~3 min -> Kite is the exchange feed, send
-        print(datetime.datetime.now(IST).strftime("%H:%M:%S"), "check failed:", "; ".join(bad))
+        if not bad and not closing and attempt >= 2: break   # open: send after ~3 min; close: use all retries first
+        print(datetime.datetime.now(IST).strftime("%H:%M:%S"), "check failed:", "; ".join(hard + soft))
         if attempt < tries - 1: time.sleep(90)
     text = message(today, kq, title)
-    print(text); print("\n(source: Zerodha Kite, %d indices; cross-checked vs NSE + Moneycontrol/Yahoo) checks: %s" % (len(kq), ("OK - all %d numbers match" % len(kq) if not soft else "OK with small open-time gaps - " + "; ".join(soft)) if not bad else "FAILED - " + "; ".join(bad)))
+    print(text); print("\n(source: Zerodha Kite, %d indices; cross-checked vs NSE + Moneycontrol/Yahoo) checks: %s" % (len(kq), ("OK - all %d numbers match" % len(kq) if not soft else "OK with notes - " + "; ".join(soft)) if not bad else "FAILED - " + "; ".join(bad)))
     if dry: sys.exit(0)
     if not os.path.exists(CFG): sys.exit("No Maytapi settings yet - run:  python3 market_close.py --setup")
     cfg = json.load(open(CFG))
@@ -224,4 +239,4 @@ if __name__ == "__main__":
         sys.exit("not sent - data check failed")
     print("delivered to", send(cfg, text), "recipient(s)")
     if soft and cfg.get("admin"):
-        send(dict(cfg, to=cfg["admin"]), "ℹ️ " + title + " sent (Kite numbers). Small cross-check gaps at the open:\n- " + "\n- ".join(soft))
+        send(dict(cfg, to=cfg["admin"]), "ℹ️ " + title + " sent to the group (Kite numbers). Cross-check notes:\n- " + "\n- ".join(soft))
